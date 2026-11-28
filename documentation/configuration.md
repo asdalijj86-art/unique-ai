@@ -12,7 +12,10 @@ in. `.env` is gitignored — never commit it.
 | `UNIQUE_AI_PORT` | `8000` | Backend port. |
 | `UNIQUE_AI_SESSION_HOURS` | `72` | Login session lifetime in hours. |
 | `UNIQUE_AI_ENV` | `development` | `development` or `production`. |
-| `GEMINI_API_KEY` | *(empty)* | Reserved for Phase 3 (AI provider interface). The owner's key is entered in the app's Settings, never in chat or a committed file. |
+| `GEMINI_API_KEY` | *(empty)* | The owner's Gemini API key (Phase 3). Read only from the environment — never hardcoded, never in a committed file. Without it the Gemini provider reports "not configured". |
+| `UNIQUE_AI_PROVIDER` | `mock` | Primary AI provider: `mock` (test-only, no key) or `gemini` (real). See `documentation/core-brain.md`. |
+| `UNIQUE_AI_FALLBACK_PROVIDERS` | *(empty)* | Comma-separated fallback providers, tried in order when the primary keeps failing. Empty by default — the mock is never an implicit fallback. |
+| `UNIQUE_AI_GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model used by the `gemini` provider. |
 
 ## Password policy (plan §12)
 

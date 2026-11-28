@@ -34,6 +34,21 @@ class Settings:
     host: str = os.environ.get("UNIQUE_AI_HOST", "127.0.0.1")
     port: int = int(os.environ.get("UNIQUE_AI_PORT", "8000"))
     environment: str = os.environ.get("UNIQUE_AI_ENV", "development")
+    # --- AI provider (Phase 3, plan §8) ---
+    # Primary provider name: "mock" (default, test-only, no key needed) or
+    # "gemini" (real; needs GEMINI_API_KEY). See documentation/core-brain.md.
+    provider: str = field(default_factory=lambda: os.environ.get("UNIQUE_AI_PROVIDER", "mock"))
+    # Comma-separated fallback providers, tried in order when the primary
+    # keeps failing. Empty by default — the mock is NEVER an implicit
+    # fallback (a silent fallback to fake answers would be a lie).
+    fallback_providers: str = field(
+        default_factory=lambda: os.environ.get("UNIQUE_AI_FALLBACK_PROVIDERS", "")
+    )
+    # Gemini API key — env only, never hardcoded, never written to a file.
+    gemini_api_key: str = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY", ""))
+    gemini_model: str = field(
+        default_factory=lambda: os.environ.get("UNIQUE_AI_GEMINI_MODEL", "gemini-2.5-flash")
+    )
 
 
 def get_settings() -> Settings:

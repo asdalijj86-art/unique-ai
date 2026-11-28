@@ -26,7 +26,9 @@ from sqlalchemy.orm import Session as SASession
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config.settings import Settings, get_settings
-from database.models import User
+from core_brain.brain import BrainError, CoreBrain
+from core_brain.providers import describe_providers, provider_chain
+from database.models import AgentTask, Conversation, ConversationMessage, User
 from database.session import get_db, init_db
 from security.auth import AuthError, get_user_from_token, login, logout, register_user
 
@@ -55,6 +57,39 @@ class LoginResponse(BaseModel):
     token: str
     token_type: str = "bearer"
     user: UserResponse
+
+
+class BrainChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=10000)
+    conversation_id: int | None = None
+    persona: str = Field(default="unica", max_length=16)
+
+
+class BrainSubtaskResponse(BaseModel):
+    id: int
+    agent_name: str
+    title: str
+    status: str
+
+
+class BrainChatResponse(BaseModel):
+    conversation_id: int
+    answer: str
+    intent: str
+    provider: str
+    persona: str
+    plan: dict
+    subtasks: list[BrainSubtaskResponse]
+    tools_used: list[str]
+
+
+class ProviderResponse(BaseModel):
+    name: str
+    model: str
+    active: bool
+    configured: bool
+    vision: bool
+    streaming: bool
 
 
 def _client_ip(request: Request) -> str | None:
@@ -88,7 +123,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="UNIQUE AI",
         description="UNIQUE AI backend — Master Plan 1",
-        version="0.2.0",
+        version="0.3.0",
         lifespan=lifespan,
     )
 
@@ -143,6 +178,105 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/auth/me", response_model=UserResponse)
     def me(user: User = Depends(_current_user)):
         return user
+
+    # --- Core Brain (Phase 3, plan §8) -----------------------------------
+
+    @app.get("/api/brain/providers", response_model=list[ProviderResponse])
+    def list_providers(user: User = Depends(_current_user)):
+        # describe_providers never includes any API key — only whether a
+        # provider is configured and which one is active.
+        return describe_providers(settings)
+
+    @app.post("/api/brain/chat", response_model=BrainChatResponse)
+    def brain_chat(
+        req: BrainChatRequest,
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        persona = req.persona.lower()
+        if persona not in ("unique", "unica"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="persona must be 'unique' or 'unica'.",
+            )
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        # Resolve the conversation FIRST so a bad conversation_id fails
+        # before the brain does any work.
+        if req.conversation_id is not None:
+            conversation = (
+                db.query(Conversation)
+                .filter(
+                    Conversation.id == req.conversation_id,
+                    Conversation.user_id == user.id,
+                )
+                .first()
+            )
+            if conversation is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Conversation not found.",
+                )
+        else:
+            conversation = Conversation(
+                user_id=user.id,
+                persona=persona,
+                title=req.message.strip()[:60] or "Conversation",
+            )
+            db.add(conversation)
+            db.flush()
+        try:
+            brain = CoreBrain(
+                providers=provider_chain(settings),
+                settings=settings,
+                documents_base_dir=repo_root,
+            )
+            result = brain.chat(req.message, persona=persona, is_owner=user.is_owner)
+        except BrainError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+
+        # Persist both messages + one agent-task row per plan step
+        # (Phase 2 models, plan §9).
+        db.add(
+            ConversationMessage(
+                conversation_id=conversation.id, role="user", content=req.message
+            )
+        )
+        db.add(
+            ConversationMessage(
+                conversation_id=conversation.id, role="assistant", content=result.answer
+            )
+        )
+        subtasks: list[BrainSubtaskResponse] = []
+        for step in result.plan.steps:
+            task = AgentTask(
+                user_id=user.id,
+                agent_name=step.agent,
+                title=step.title[:256],
+                status="done",
+                payload=f"intent={result.intent}; tool={step.tool or ''}",
+                result=(step.outcome or "")[:2000],
+            )
+            db.add(task)
+            db.flush()
+            subtasks.append(
+                BrainSubtaskResponse(
+                    id=task.id, agent_name=task.agent_name, title=task.title, status=task.status
+                )
+            )
+        db.commit()
+        return BrainChatResponse(
+            conversation_id=conversation.id,
+            answer=result.answer,
+            intent=result.intent,
+            provider=result.provider,
+            persona=persona,
+            plan=result.plan.as_dict(),
+            subtasks=subtasks,
+            tools_used=result.tools_used,
+        )
 
     return app
 
