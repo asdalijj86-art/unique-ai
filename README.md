@@ -37,12 +37,12 @@ UNIQUE-AI/
 └── .env.example
 ```
 
-## Status — Phase 2 complete (structure + SQLite + auth)
+## Status — Phases 2–4 complete
 
 - [x] Phase 1 — Inspect + feasibility report (see `files/master-plan-1-feasibility-report.md`)
 - [x] **Phase 2 — Project structure, SQLite database, owner authentication**
-- [ ] Phase 3 — UNIQUE CORE BRAIN + AI provider interface
-- [ ] Phase 4 — UNIQUE + UNICA personalities
+- [x] **Phase 3 — UNIQUE CORE BRAIN + AI provider interface** (see `documentation/core-brain.md`)
+- [x] **Phase 4 — UNIQUE + UNICA personalities** (see `documentation/personas.md`)
 - [ ] Phase 5 — Shared memory
 - [ ] Phase 6 — Seven agents
 - [ ] Phase 7 — Task distribution engine
@@ -70,6 +70,24 @@ UNIQUE-AI/
   (key from `UNIQUE_AI_SECRET_KEY` only — never hardcoded).
 - **Tests** (`tests/`): pytest — database CRUD + constraints, auth service
   + HTTP API (register, login, wrong password, expiry, logout, audit log).
+
+## Phase 4 — what was built
+
+- **Personas** (`personalities/`): UNIQUE (male) and UNICA (female,
+  default) — identity, system prompt, Urdu/English/Roman Urdu, shared
+  memory + conversation context, and a delegation interface to all seven
+  agents (`persona.delegate(agent, title)`). Voice configs are defined
+  per persona (Edge TTS neural voices + Gemini TTS fallback) but are
+  **not wired** — real STT/TTS is Phase 11 (see `documentation/personas.md`).
+- **Lossless switching**: the active persona is one `preferences` row
+  (`active_persona`); switching never touches conversations, messages or
+  agent tasks. Owner-only (`POST /api/personas/switch`), audited.
+- **Brain wiring**: `POST /api/brain/chat` without `persona` uses the
+  active persona; an explicit value overrides it for that turn only;
+  unknown persona → 400; the conversation row records the persona that
+  answered.
+- **Tests** (`tests/`): 18 new persona unit + API tests, including the
+  lossless-switch proof. Full suite: 86 passed.
 
 ## Quick start (development)
 

@@ -33,6 +33,7 @@ from core_brain.planning import Plan, PlanStep, plan_for
 from core_brain.providers import provider_chain
 from core_brain.providers.base import BaseProvider, ChatMessage, ProviderError
 from core_brain.tools import ToolRegistry
+from personalities import get_persona, normalize_persona
 
 MAX_ATTEMPTS_PER_PROVIDER = 2
 BACKOFF_BASE_SECONDS = 0.5
@@ -47,20 +48,9 @@ class BrainResult:
     answer: str
     intent: str
     provider: str
+    persona: str
     plan: Plan
     tools_used: list[str] = field(default_factory=list)
-
-
-PERSONA_SYSTEM_PROMPTS = {
-    "unique": (
-        "You are UNIQUE, a friendly, loving, natural and helpful male AI assistant. "
-        "Answer helpfully and warmly. You share memory and context with UNICA."
-    ),
-    "unica": (
-        "You are UNICA, a friendly, loving, natural and helpful female AI assistant. "
-        "Answer helpfully and warmly. You share memory and context with UNIQUE."
-    ),
-}
 
 
 class CoreBrain:
@@ -116,16 +106,18 @@ class CoreBrain:
         """Run one turn: understand → plan → tools → provider answer."""
         if not (message or "").strip():
             raise BrainError("Message must not be empty.")
-        persona = persona.lower()
-        if persona not in PERSONA_SYSTEM_PROMPTS:
-            raise BrainError(f"Unknown persona {persona!r}. Use 'unique' or 'unica'.")
+        try:
+            persona = normalize_persona(persona)
+        except ValueError as exc:
+            raise BrainError(str(exc)) from exc
+        persona_definition = get_persona(persona)
 
         detected_intent = intent_module.classify(message, self.primary_provider)
         plan = plan_for(detected_intent, message)
         tools_used: list[str] = []
         self._run_tool_steps(plan, is_owner=is_owner, tools_used=tools_used)
 
-        system_prompt = PERSONA_SYSTEM_PROMPTS[persona]
+        system_prompt = persona_definition.system_prompt
         tool_context = "\n".join(
             f"- Step {i} ({step.agent}): {step.outcome}"
             for i, step in enumerate(plan.steps)
@@ -147,6 +139,7 @@ class CoreBrain:
             answer=answer,
             intent=detected_intent,
             provider=provider_name,
+            persona=persona,
             plan=plan,
             tools_used=tools_used,
         )
