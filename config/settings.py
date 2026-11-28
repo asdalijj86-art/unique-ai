@@ -25,7 +25,7 @@ class Settings:
 
     # SQLite first (plan §9); the SQLAlchemy layer is written so the URL can
     # later point at PostgreSQL, e.g. postgresql+psycopg2://user:pass@host/db.
-    database_url: str = field(default_factory=_default_database_url)
+    database_url: str = field(default_factory=lambda: os.environ.get("DATABASE_URL", _default_database_url()))
     # Fernet key (base64 urlsafe 32-byte key) for encrypting stored secrets.
     # Generate one with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
     secret_key: str = os.environ.get("UNIQUE_AI_SECRET_KEY", "")
