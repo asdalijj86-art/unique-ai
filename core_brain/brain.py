@@ -110,6 +110,7 @@ class CoreBrain:
         memory_context: str = "",
         recalled_memories: list[dict] | None = None,
         recent_context: list[dict] | None = None,
+        agent: str | None = None,
     ) -> BrainResult:
         """Run one turn: understand → plan → tools → provider answer.
 
@@ -121,6 +122,12 @@ class CoreBrain:
         memories are reported back on the result so the caller (and the
         API response) can say exactly what was recalled. With no memory
         passed in, the turn behaves exactly as before.
+
+        Phase 6 (plan §3): ``agent`` runs the whole turn under that
+        agent; omitted, each plan step routes to its own specialist.
+        Either way the PERSONA (UNIQUE/UNICA) performs the turn
+        directly through this brain — personas never need an agent as
+        a middleman, and agents never restrict what the persona can do.
         """
         if not (message or "").strip():
             raise BrainError("Message must not be empty.")
@@ -131,7 +138,13 @@ class CoreBrain:
         persona_definition = get_persona(persona)
 
         detected_intent = intent_module.classify(message, self.primary_provider)
-        plan = plan_for(detected_intent, message)
+        try:
+            # ``agent`` runs the whole turn under THAT agent (Phase 6:
+            # the brain can run a step under any agent when asked);
+            # omitted, each plan step routes to its own specialist.
+            plan = plan_for(detected_intent, message, agent=agent)
+        except ValueError as exc:
+            raise BrainError(str(exc)) from exc
         tools_used: list[str] = []
         self._run_tool_steps(plan, is_owner=is_owner, tools_used=tools_used)
 

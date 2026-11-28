@@ -1,0 +1,459 @@
+"""Agent service (Master Plan 1, Phase 6, plan §3/§4).
+
+Dispatch, execution, status/workload, history and cooperation for the
+seven agents in :mod:`agents.roster`.
+
+How a task runs
+---------------
+:meth:`AgentService.create_task` (or :meth:`dispatch`) writes one
+``agent_tasks`` row (``pending``), runs it **synchronously through the
+Core Brain** — the same brain, the same shared tool registry and the
+same provider chain UNIQUE/UNICA use — and then writes the outcome
+back onto the row (``done`` with the brain's answer as ``result``, or
+``failed`` with the honest error). Nothing is faked: a ``done`` row
+means the brain actually answered; a provider failure is a ``failed``
+row, never a fabricated answer. Live Gemini work is UNTESTED in this
+VM (no API key — never invent or request one); the mock provider is
+the test-only default.
+
+Equal capabilities, concretely: ``create_task`` accepts ANY
+(capability, agent) pair. The capability only decides what the task
+IS (recorded in the row's ``payload``); it never restricts WHO may
+run it. ``dispatch`` with no agent picks the specialist for the
+capability; ``dispatch`` with an agent runs that agent even when the
+capability is not its specialty — that is the proof, and
+``tests/test_agents.py`` exercises all 7 × 7 pairs.
+
+Cooperation — handoff / reassign
+---------------------------------
+:meth:`AgentService.reassign` moves a task to another agent: the SAME
+``agent_tasks`` row keeps its title, payload (the full shared context:
+capability + detail + everything the first agent produced) and result,
+only ``agent_name`` changes, its status becomes ``"reassigned"`` (an
+open state — the new agent still owes the work), and the move is
+written to the audit log (``agent.task_reassign``). The new agent
+therefore sees everything the old one saw and did; no context is lost
+in the handoff. Re-running a reassigned task is the Phase 7 task
+engine's job — Phase 6 does not silently re-run it.
+
+Status / workload
+-----------------
+An agent is ``"working"`` when it has at least one open task and
+``"idle"`` otherwise. Open means status in ``pending`` / ``running`` /
+``reassigned`` (a reassigned task is still owed work, by its new
+agent). Counts come from the ``agent_tasks`` table, never from memory.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime, timezone
+
+from sqlalchemy.orm import Session as SASession
+
+from agents.roster import (
+    CAPABILITIES,
+    AgentDefinition,
+    UnknownAgentError,
+    UnknownCapabilityError,
+    agent_for_capability,
+    get_agent,
+    list_agents,
+    normalize_agent_name,
+    normalize_capability,
+)
+from database.models import AgentTask
+from memory.service import MemoryService
+from security.audit import write_audit_log
+
+# Statuses that count as "this agent still owes work".
+OPEN_STATUSES = frozenset({"pending", "running", "reassigned"})
+# Statuses a finished task can hold.
+DONE_STATUSES = frozenset({"done", "failed"})
+
+AUDIT_TASK_CREATE = "agent.task_create"
+AUDIT_TASK_COMPLETE = "agent.task_complete"
+AUDIT_TASK_FAIL = "agent.task_fail"
+AUDIT_TASK_REASSIGN = "agent.task_reassign"
+
+_MAX_TITLE = 256
+_MAX_RESULT = 2000
+
+
+class AgentError(ValueError):
+    """An agent operation failed (message is safe to show)."""
+
+
+class AgentNotFound(AgentError):
+    """The requested agent task does not exist (for this user)."""
+
+
+class AgentValidationError(AgentError):
+    """The caller's input is invalid (empty title, bad capability…)."""
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.isoformat()
+
+
+def _task_dict(row: AgentTask, capability: str | None = None) -> dict:
+    return {
+        "id": row.id,
+        "agent_name": row.agent_name,
+        "title": row.title,
+        "status": row.status,
+        "payload": row.payload,
+        "result": row.result,
+        "capability": capability,
+        "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at),
+    }
+
+
+def _capability_from_payload(payload: str) -> str | None:
+    """Recover the capability recorded in a task row's payload."""
+    for part in (payload or "").split(";"):
+        part = part.strip()
+        if part.startswith("capability="):
+            value = part.split("=", 1)[1].strip()
+            return value if value in CAPABILITIES else None
+    return None
+
+
+class AgentService:
+    """Dispatch, execution, status and cooperation for one user."""
+
+    def __init__(
+        self,
+        db: SASession,
+        user_id: int,
+        brain=None,
+        settings=None,
+    ) -> None:
+        self.db = db
+        self.user_id = user_id
+        # ``brain`` is an injected CoreBrain (tests pass one built on the
+        # mock provider). When None, one is built lazily on first use
+        # from the configured provider chain — the import lives inside
+        # the method so this module never imports core_brain at import
+        # time (core_brain.planning imports the roster, so a top-level
+        # import here would be a cycle).
+        self._brain = brain
+        self._settings = settings
+
+    # -- roster ------------------------------------------------------------
+
+    def roster(self) -> list[AgentDefinition]:
+        return list_agents()
+
+    def get_agent(self, name: str) -> AgentDefinition:
+        try:
+            return get_agent(name)
+        except UnknownAgentError as exc:
+            raise AgentValidationError(str(exc)) from exc
+
+    # -- status / workload -------------------------------------------------
+
+    def open_task_count(self, agent_name: str) -> int:
+        agent = normalize_agent_name(agent_name)
+        return (
+            self.db.query(AgentTask)
+            .filter(
+                AgentTask.user_id == self.user_id,
+                AgentTask.agent_name == agent,
+                AgentTask.status.in_(list(OPEN_STATUSES)),
+            )
+            .count()
+        )
+
+    def status_for(self, agent_name: str) -> dict:
+        """``{"name", "status" ("idle"/"working"), "open_task_count"}``."""
+        agent = self.get_agent(agent_name)
+        count = self.open_task_count(agent.name)
+        return {
+            "name": agent.name,
+            "status": "working" if count > 0 else "idle",
+            "open_task_count": count,
+        }
+
+    def agents_with_status(self) -> list[dict]:
+        """The whole roster, each entry carrying live status + workload."""
+        out: list[dict] = []
+        for agent in list_agents():
+            info = self.status_for(agent.name)
+            out.append(agent.as_dict(status=info["status"], open_task_count=info["open_task_count"]))
+        return out
+
+    # -- history -----------------------------------------------------------
+
+    def task_history(
+        self,
+        agent_name: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[AgentTask]:
+        """Past tasks via the shared-memory service (plan §9: agent task
+        history lives in ``agent_tasks`` and is read back here)."""
+        if agent_name is not None:
+            agent_name = normalize_agent_name(agent_name)
+        if status is not None:
+            status = status.strip().lower()
+            if status not in ("pending", "running", "done", "failed", "reassigned"):
+                raise AgentValidationError(
+                    "status must be pending, running, done, failed or reassigned."
+                )
+        return MemoryService(self.db, self.user_id).agent_task_history(
+            agent_name=agent_name, status=status, limit=limit
+        )
+
+    def get_task(self, task_id: int) -> AgentTask:
+        row = (
+            self.db.query(AgentTask)
+            .filter(AgentTask.id == task_id, AgentTask.user_id == self.user_id)
+            .first()
+        )
+        if row is None:
+            raise AgentNotFound(f"Agent task {task_id} not found.")
+        return row
+
+    # -- dispatch + execution ----------------------------------------------
+
+    def dispatch(
+        self,
+        title: str,
+        detail: str = "",
+        capability: str | None = None,
+        agent_name: str | None = None,
+        persona: str = "unica",
+        is_owner: bool = True,
+    ) -> AgentTask:
+        """Run a task under an agent.
+
+        - ``agent_name`` given → that agent runs it, whatever the
+          capability is (equal capabilities).
+        - ``agent_name`` omitted → the specialist for ``capability``
+          runs it (default routing); ``capability`` omitted too → the
+          title is classified and the matching specialist runs it.
+        Returns the finished ``AgentTask`` row (``done`` or ``failed``).
+        """
+        if agent_name is not None:
+            agent = self.get_agent(agent_name).name
+        elif capability is not None:
+            agent = agent_for_capability(normalize_capability(capability))
+        else:
+            agent = self._agent_for_title(title)
+        capability = (
+            normalize_capability(capability)
+            if capability is not None
+            else get_agent(agent).specialty_capability
+        )
+        return self.create_task(
+            agent_name=agent,
+            title=title,
+            detail=detail,
+            capability=capability,
+            persona=persona,
+            is_owner=is_owner,
+        )
+
+    def dispatch_by_capability(
+        self,
+        capability: str,
+        title: str,
+        detail: str = "",
+        persona: str = "unica",
+        is_owner: bool = True,
+    ) -> AgentTask:
+        """Run a task under its specialist (default routing only)."""
+        return self.dispatch(
+            title=title,
+            detail=detail,
+            capability=normalize_capability(capability),
+            persona=persona,
+            is_owner=is_owner,
+        )
+
+    def create_task(
+        self,
+        agent_name: str,
+        title: str,
+        detail: str = "",
+        capability: str | None = None,
+        persona: str = "unica",
+        is_owner: bool = True,
+    ) -> AgentTask:
+        """Create an ``agent_tasks`` row and run it through the brain.
+
+        Status transitions, all persisted: ``pending`` → ``running`` →
+        ``done`` (brain answered) or ``failed`` (brain raised — the
+        error text is the result, never a fabricated answer).
+        """
+        agent = self.get_agent(agent_name).name
+        title = (title or "").strip()
+        if not title:
+            raise AgentValidationError("Task title must not be empty.")
+        if len(title) > _MAX_TITLE:
+            raise AgentValidationError("Task title must be at most 256 characters.")
+        if capability is None:
+            capability = get_agent(agent).specialty_capability
+        else:
+            try:
+                capability = normalize_capability(capability)
+            except UnknownCapabilityError as exc:
+                raise AgentValidationError(str(exc)) from exc
+        detail = (detail or "").strip()
+        payload = f"capability={capability}"
+        if detail:
+            payload += f"; detail={detail}"
+        row = AgentTask(
+            user_id=self.user_id,
+            agent_name=agent,
+            title=title,
+            status="pending",
+            payload=payload,
+            result="",
+        )
+        self.db.add(row)
+        self.db.commit()
+        self.db.refresh(row)
+        write_audit_log(
+            self.db,
+            AUDIT_TASK_CREATE,
+            user_id=self.user_id,
+            detail=f"Task {row.id} created for {agent} (capability={capability}).",
+        )
+        self._run(row, capability=capability, persona=persona, is_owner=is_owner)
+        return row
+
+    def _run(
+        self,
+        row: AgentTask,
+        capability: str,
+        persona: str = "unica",
+        is_owner: bool = True,
+    ) -> None:
+        """Execute one pending row through the Core Brain."""
+        row.status = "running"
+        self.db.commit()
+        prompt = row.title
+        detail = self._detail_from_payload(row.payload)
+        if detail:
+            prompt += f"\n{detail}"
+        try:
+            brain = self._get_brain()
+            result = brain.chat(
+                prompt,
+                persona=persona,
+                is_owner=is_owner,
+                agent=row.agent_name,
+            )
+            row.result = result.answer[:_MAX_RESULT]
+            row.status = "done"
+            self.db.commit()
+            write_audit_log(
+                self.db,
+                AUDIT_TASK_COMPLETE,
+                user_id=self.user_id,
+                detail=f"Task {row.id} done by {row.agent_name} "
+                f"(capability={capability}, provider={result.provider}).",
+            )
+        except Exception as exc:  # BrainError (all providers failed) etc.
+            row.result = f"Task failed: {exc}"[:_MAX_RESULT]
+            row.status = "failed"
+            self.db.commit()
+            write_audit_log(
+                self.db,
+                AUDIT_TASK_FAIL,
+                user_id=self.user_id,
+                detail=f"Task {row.id} failed under {row.agent_name}: {exc}",
+            )
+
+    @staticmethod
+    def _detail_from_payload(payload: str) -> str:
+        for part in (payload or "").split(";"):
+            part = part.strip()
+            if part.startswith("detail="):
+                return part.split("=", 1)[1].strip()
+        return ""
+
+    def _agent_for_title(self, title: str) -> str:
+        """Classify a bare title (no agent, no capability) to a specialist."""
+        from core_brain.intent import classify_rules
+
+        return agent_for_capability(_intent_capability(classify_rules(title or "")))
+
+    def _get_brain(self):
+        """The injected brain, or one built from the provider chain."""
+        if self._brain is not None:
+            return self._brain
+        from config.settings import get_settings
+        from core_brain.brain import CoreBrain
+        from core_brain.providers import provider_chain
+
+        settings = self._settings or get_settings()
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self._brain = CoreBrain(
+            providers=provider_chain(settings),
+            settings=settings,
+            documents_base_dir=repo_root,
+        )
+        return self._brain
+
+    # -- cooperation: reassign / handoff -----------------------------------
+
+    def reassign(self, task_id: int, to_agent: str) -> AgentTask:
+        """Hand a task to another agent (cooperation, plan §3/§4).
+
+        The SAME row moves: title, payload (capability + detail + the
+        shared context) and result travel with it; only ``agent_name``
+        changes and status becomes ``"reassigned"`` — still open work,
+        now owed by the new agent. The move is audited
+        (``agent.task_reassign``) with the from → to names. The task is
+        NOT re-run here: re-execution of reassigned work is the Phase 7
+        task engine's job.
+        """
+        new_agent = self.get_agent(to_agent).name
+        row = self.get_task(task_id)
+        if row.agent_name == new_agent:
+            raise AgentValidationError(
+                f"Task {task_id} is already assigned to {new_agent}."
+            )
+        old_agent = row.agent_name
+        row.agent_name = new_agent
+        row.status = "reassigned"
+        row.payload = (row.payload or "") + f"; reassigned_from={old_agent}"
+        self.db.commit()
+        self.db.refresh(row)
+        write_audit_log(
+            self.db,
+            AUDIT_TASK_REASSIGN,
+            user_id=self.user_id,
+            detail=f"Task {task_id} reassigned from {old_agent} to {new_agent}.",
+        )
+        return row
+
+
+def _intent_capability(intent: str) -> str:
+    """Map a brain intent onto the capability it exercises."""
+    return {
+        "research": "research",
+        "question": "research",
+        "web_search": "web_search",
+        "social_media": "social_media",
+        "read_document": "files_documents",
+        "write_code": "coding",
+        "run_code": "coding",
+        "data_analysis": "data_analysis",
+        "scheduling": "scheduling",
+        "general": "research",
+        "greeting": "research",
+    }.get(intent, "research")
+
+
+def task_to_dict(row: AgentTask) -> dict:
+    """Public shape of an agent task, with its capability recovered."""
+    return _task_dict(row, capability=_capability_from_payload(row.payload))

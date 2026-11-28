@@ -24,8 +24,17 @@ Phase 5 (shared memory, plan §9) adds:
 - GET  /api/memory/export — full JSON export
 - GET  /api/memory/backup — Fernet-encrypted backup (plaintext if no key)
 - POST /api/memory/import — restore from an export/backup (merge/replace)
-All memory endpoints are owner-only. /api/brain/chat recalls relevant
-long-term memory + recent conversation turns and reports what it recalled.
+Phase 6 (seven agents, plan §3) adds:
+- GET  /api/agents — the seven-agent roster (specialty, capabilities,
+  live status, open-task counts)
+- GET  /api/agents/{name} — one agent + its recent tasks
+- GET  /api/agents/{name}/tasks — that agent's task history
+- POST /api/agents/{name}/task — owner-only: create + run a task for
+  that agent through the Core Brain (any capability, any agent)
+- POST /api/agents/tasks/{id}/reassign — owner-only: hand a task to
+  another agent (audited, shared context travels on the task row)
+Unknown agent → 404; bad input → 400. Task creation and reassignment
+are owner-only; roster/history reads need any authenticated user.
 """
 
 from __future__ import annotations
@@ -45,6 +54,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config.settings import Settings, get_settings
 from core_brain.brain import BrainError, CoreBrain
 from core_brain.providers import describe_providers, provider_chain
+from agents.roster import get_agent as get_agent_definition
+from agents.roster import is_valid_agent
+from agents.service import (
+    AgentNotFound,
+    AgentService,
+    AgentValidationError,
+    task_to_dict,
+)
 from database.models import (
     AgentTask,
     Conversation,
@@ -288,6 +305,34 @@ class ProviderResponse(BaseModel):
     streaming: bool
 
 
+class AgentResponse(BaseModel):
+    name: str
+    specialty: str
+    specialty_capability: str
+    description: str
+    capabilities: list[str]
+    status: str
+    open_task_count: int
+    recent_tasks: list[AgentTaskResponse] = []
+
+
+class AgentTaskCreateRequest(BaseModel):
+    # Validated manually (not with min_length) so bad input is a 400,
+    # not a 422 — the agents API promises 400 for bad input.
+    title: str = Field(default="")
+    detail: str = Field(default="", max_length=10000)
+    capability: str | None = Field(default=None, max_length=32)
+    persona: str | None = Field(default=None, max_length=16)
+
+
+class AgentTaskRunResponse(AgentTaskResponse):
+    capability: str | None = None
+
+
+class ReassignRequest(BaseModel):
+    to_agent: str = Field(default="", max_length=16)
+
+
 def _client_ip(request: Request) -> str | None:
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded:
@@ -343,6 +388,33 @@ def _memory_response(row: Memory) -> MemoryResponse:
     )
 
 
+def _agent_task_response(row: AgentTask) -> AgentTaskResponse:
+    return AgentTaskResponse(
+        id=row.id,
+        agent_name=row.agent_name,
+        title=row.title,
+        status=row.status,
+        payload=row.payload,
+        result=row.result,
+        created_at=_iso(row.created_at),
+        updated_at=_iso(row.updated_at),
+    )
+
+
+def _agents_service(user: User, db: SASession, settings: Settings) -> AgentService:
+    return AgentService(db, user.id, settings=settings)
+
+
+def _agent_or_404(name: str):
+    """The agent definition for ``name``, or a 404 for an unknown agent."""
+    if not is_valid_agent(name):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown agent {name!r}.",
+        )
+    return get_agent_definition(name)
+
+
 def _memory_service(user: User, db: SASession) -> MemoryService:
     return MemoryService(db, user.id)
 
@@ -367,7 +439,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="UNIQUE AI",
         description="UNIQUE AI backend — Master Plan 1",
-        version="0.4.0",
+        version="0.5.0",
         lifespan=lifespan,
     )
 
@@ -740,6 +812,99 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except MemoryDecryptionError as exc:
             raise _memory_error_to_http(exc) from exc
         return ImportResponse(**result)
+
+    # --- Seven agents (Phase 6, plan §3) --------------------------------
+    # Roster/history reads need any authenticated user (scoped to their
+    # own tasks); creating and reassigning tasks are owner-only.
+
+    @app.get("/api/agents", response_model=list[AgentResponse])
+    def list_agents_route(
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        return [
+            AgentResponse(**entry)
+            for entry in _agents_service(user, db, settings).agents_with_status()
+        ]
+
+    @app.post("/api/agents/tasks/{task_id}/reassign", response_model=AgentTaskRunResponse)
+    def reassign_task_route(
+        task_id: int,
+        req: ReassignRequest,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        service = _agents_service(user, db, settings)
+        try:
+            row = service.reassign(task_id, req.to_agent)
+        except AgentNotFound as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except AgentValidationError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return AgentTaskRunResponse(**task_to_dict(row))
+
+    @app.get("/api/agents/{name}", response_model=AgentResponse)
+    def get_agent_route(
+        name: str,
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        definition = _agent_or_404(name)
+        service = _agents_service(user, db, settings)
+        info = service.status_for(definition.name)
+        recent = service.task_history(agent_name=definition.name, limit=10)
+        return AgentResponse(
+            **definition.as_dict(
+                status=info["status"], open_task_count=info["open_task_count"]
+            ),
+            recent_tasks=[_agent_task_response(row) for row in recent],
+        )
+
+    @app.get("/api/agents/{name}/tasks", response_model=list[AgentTaskResponse])
+    def list_agent_tasks_by_agent_route(
+        name: str,
+        status: str | None = None,
+        limit: int = 50,
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(name)
+        service = _agents_service(user, db, settings)
+        try:
+            rows = service.task_history(agent_name=name, status=status, limit=limit)
+        except AgentValidationError as exc:
+            # NOTE: the query parameter is named `status`, shadowing the
+            # imported `fastapi.status` module in this function — hence
+            # the literal 400 here instead of status.HTTP_400_BAD_REQUEST.
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return [_agent_task_response(row) for row in rows]
+
+    @app.post("/api/agents/{name}/task", response_model=AgentTaskRunResponse)
+    def create_agent_task_route(
+        name: str,
+        req: AgentTaskCreateRequest,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(name)
+        if req.persona is not None and not is_valid_persona(req.persona.strip().lower()):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="persona must be 'unique' or 'unica'.",
+            )
+        service = _agents_service(user, db, settings)
+        try:
+            row = service.create_task(
+                agent_name=name,
+                title=req.title,
+                detail=req.detail,
+                capability=req.capability,
+                persona=(req.persona or "unica").strip().lower(),
+                is_owner=True,
+            )
+        except AgentValidationError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return AgentTaskRunResponse(**task_to_dict(row))
 
     # --- Core Brain (Phase 3, plan §8) -----------------------------------
 
