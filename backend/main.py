@@ -35,6 +35,16 @@ Phase 6 (seven agents, plan §3) adds:
   another agent (audited, shared context travels on the task row)
 Unknown agent → 404; bad input → 400. Task creation and reassignment
 are owner-only; roster/history reads need any authenticated user.
+
+Phase 7 (task distribution engine, plan §4) adds:
+- POST /api/tasks/distribute — owner-only: understand a request,
+  divide it into subtasks, assign by workload, run them (retrying a
+  failed subtask once with another agent), combine the results
+- GET  /api/tasks/{id} — one distributed task + subtasks + progress
+- GET  /api/tasks — distributed tasks, newest first, with progress
+Unknown distributed task → 404; bad input → 400. Distribution is
+owner-only; reads need any authenticated user (scoped to their own
+tasks).
 """
 
 from __future__ import annotations
@@ -66,11 +76,18 @@ from database.models import (
     AgentTask,
     Conversation,
     ConversationMessage,
+    DistributedTask,
     Memory,
     Project,
     User,
 )
 from database.session import get_db, init_db
+from task_engine.engine import (
+    DistributedTaskNotFound,
+    EngineValidationError,
+    TaskEngine,
+    distributed_task_to_dict,
+)
 from memory.service import (
     MemoryDecryptionError,
     MemoryNotFound,
@@ -333,6 +350,47 @@ class ReassignRequest(BaseModel):
     to_agent: str = Field(default="", max_length=16)
 
 
+class DistributeRequest(BaseModel):
+    # Validated manually (not with min_length) so bad input is a 400,
+    # not a 422 — the tasks API promises 400 for bad input.
+    request: str = Field(default="")
+    persona: str | None = Field(default=None, max_length=16)
+
+
+class SubtaskResponse(BaseModel):
+    id: int
+    distributed_task_id: int | None = None
+    step_index: int | None = None
+    agent_name: str
+    title: str
+    status: str
+    depends_on: list[int] = []
+    attempts: int = 0
+    payload: str = ""
+    result: str = ""
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class TaskProgressResponse(BaseModel):
+    total: int
+    done: int
+    failed: int
+    percent: int
+
+
+class DistributedTaskResponse(BaseModel):
+    id: int
+    request: str
+    intent: str
+    status: str
+    combined_answer: str
+    progress: TaskProgressResponse
+    subtasks: list[SubtaskResponse]
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
 def _client_ip(request: Request) -> str | None:
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded:
@@ -439,7 +497,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="UNIQUE AI",
         description="UNIQUE AI backend — Master Plan 1",
-        version="0.5.0",
+        version="0.6.0",
         lifespan=lifespan,
     )
 
@@ -905,6 +963,71 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except AgentValidationError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         return AgentTaskRunResponse(**task_to_dict(row))
+
+    # --- Task distribution engine (Phase 7, plan §4) ---------------------
+    # Distribution is owner-only; reads need any authenticated user and
+    # are scoped to the caller's own distributed tasks. Execution is
+    # synchronous inside the distribute call (no background worker yet
+    # — see task_engine/engine.py); the parent row and every subtask row
+    # are persisted in SQLite, so progress is queryable afterwards.
+
+    def _distributed_task_response(
+        engine: TaskEngine, row: DistributedTask
+    ) -> DistributedTaskResponse:
+        return DistributedTaskResponse(
+            **distributed_task_to_dict(row, engine.subtasks_for(row.id))
+        )
+
+    @app.post("/api/tasks/distribute", response_model=DistributedTaskResponse)
+    def distribute_task_route(
+        req: DistributeRequest,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        if req.persona is not None and not is_valid_persona(req.persona.strip().lower()):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="persona must be 'unique' or 'unica'.",
+            )
+        engine = TaskEngine(db, user.id, settings=settings)
+        try:
+            row = engine.distribute(
+                req.request,
+                persona=(req.persona or "unica").strip().lower(),
+                is_owner=True,
+            )
+        except EngineValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return _distributed_task_response(engine, row)
+
+    @app.get("/api/tasks", response_model=list[DistributedTaskResponse])
+    def list_distributed_tasks_route(
+        limit: int = 50,
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        engine = TaskEngine(db, user.id, settings=settings)
+        return [
+            _distributed_task_response(engine, row)
+            for row in engine.list_distributed_tasks(limit=limit)
+        ]
+
+    @app.get("/api/tasks/{task_id}", response_model=DistributedTaskResponse)
+    def get_distributed_task_route(
+        task_id: int,
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        engine = TaskEngine(db, user.id, settings=settings)
+        try:
+            row = engine.get_distributed_task(task_id)
+        except DistributedTaskNotFound as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+            ) from exc
+        return _distributed_task_response(engine, row)
 
     # --- Core Brain (Phase 3, plan §8) -----------------------------------
 

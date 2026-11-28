@@ -14,6 +14,9 @@ Tables:
 - projects — user projects / saved work
 - agent_tasks — work assigned to the seven agents (ORION, NOVA, PIXEL,
   ATLAS, NEXUS, QUANTUM, CHRONOS)
+- distributed_tasks — Phase 7 (plan §4): one row per user request handed
+  to the task distribution engine; its subtasks are ``agent_tasks`` rows
+  linked through ``AgentTask.distributed_task_id``
 - audit_logs — security audit trail (auth events, etc.)
 """
 
@@ -72,6 +75,7 @@ class User(Base, TimestampMixin):
     preferences: Mapped[list["Preference"]] = relationship("Preference", back_populates="user", cascade="all, delete-orphan")
     projects: Mapped[list["Project"]] = relationship("Project", back_populates="user", cascade="all, delete-orphan")
     agent_tasks: Mapped[list["AgentTask"]] = relationship("AgentTask", back_populates="user", cascade="all, delete-orphan")
+    distributed_tasks: Mapped[list["DistributedTask"]] = relationship("DistributedTask", back_populates="user", cascade="all, delete-orphan")
     audit_logs: Mapped[list["AuditLog"]] = relationship("AuditLog", back_populates="user", cascade="all, delete-orphan")
 
 
@@ -180,6 +184,16 @@ class AgentTask(Base, TimestampMixin):
     ``status``: pending | running | done | failed | reassigned.
     ``agent_name`` is one of ORION, NOVA, PIXEL, ATLAS, NEXUS, QUANTUM,
     CHRONOS (names are specialties, not restrictions — plan §3).
+
+    Phase 7 (task distribution engine): when a row is a subtask of a
+    distributed request, ``distributed_task_id`` links it to its parent
+    ``DistributedTask`` row, ``step_index`` is its position in the
+    parent's plan (0-based), ``depends_on`` is a JSON list of step
+    indices that must finish ``done`` before this subtask may run, and
+    ``attempts`` counts how many times the engine ran it (1 normally,
+    2 when it was reassigned once after a failure, 0 when it was
+    skipped because a dependency failed). Standalone agent tasks
+    (Phases 3/6) leave ``distributed_task_id`` / ``step_index`` NULL.
     """
 
     __tablename__ = "agent_tasks"
@@ -191,10 +205,55 @@ class AgentTask(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
     payload: Mapped[str] = mapped_column(Text, nullable=False, default="")
     result: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # Phase 7 link to the parent distributed task (NULL = standalone
+    # task). Added in Phase 7; databases created before it gain the
+    # columns via the lightweight migration in init_db().
+    distributed_task_id: Mapped[int | None] = mapped_column(
+        ForeignKey("distributed_tasks.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    step_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    depends_on: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     user: Mapped["User"] = relationship("User", back_populates="agent_tasks")
+    distributed_task: Mapped["DistributedTask | None"] = relationship(
+        "DistributedTask", back_populates="subtasks"
+    )
 
     __table_args__ = (Index("ix_agent_tasks_user_agent_status", "user_id", "agent_name", "status"),)
+
+
+class DistributedTask(Base, TimestampMixin):
+    """One user request handed to the Phase 7 task distribution engine
+    (plan §4).
+
+    ``status``: ``"running"`` while subtasks execute, then ``"done"``
+    (every subtask finished), ``"partially_failed"`` (at least one
+    subtask finished and at least one failed — the combined answer
+    still contains the finished parts, and says plainly which parts
+    failed and why), or ``"failed"`` (no subtask finished).
+    ``combined_answer`` is the single final answer the engine built
+    from the per-subtask results (see ``task_engine/engine.py``).
+    ``intent`` is the Core Brain intent the request was classified as.
+    The subtasks themselves are ``agent_tasks`` rows linked through
+    ``AgentTask.distributed_task_id``.
+    """
+
+    __tablename__ = "distributed_tasks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    request: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    intent: Mapped[str] = mapped_column(String(32), nullable=False, default="general")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")
+    combined_answer: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+    user: Mapped["User"] = relationship("User", back_populates="distributed_tasks")
+    subtasks: Mapped[list["AgentTask"]] = relationship(
+        "AgentTask", back_populates="distributed_task"
+    )
+
+    __table_args__ = (Index("ix_distributed_tasks_user", "user_id"),)
 
 
 class AuditLog(Base):

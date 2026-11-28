@@ -72,6 +72,22 @@ def init_db(settings: Settings | None = None) -> None:
             columns = [row[1] for row in conn.execute(text("PRAGMA table_info(memories)"))]
             if columns and "project_id" not in columns:
                 conn.execute(text("ALTER TABLE memories ADD COLUMN project_id INTEGER"))
+            # Phase 7: agent_tasks gains the distributed-task link
+            # (distributed_task_id / step_index / depends_on / attempts).
+            # The new distributed_tasks table itself comes from
+            # create_all above; only the added columns need ALTER TABLE.
+            task_columns = [
+                row[1] for row in conn.execute(text("PRAGMA table_info(agent_tasks)"))
+            ]
+            if task_columns:
+                for column, ddl in (
+                    ("distributed_task_id", "ALTER TABLE agent_tasks ADD COLUMN distributed_task_id INTEGER"),
+                    ("step_index", "ALTER TABLE agent_tasks ADD COLUMN step_index INTEGER"),
+                    ("depends_on", "ALTER TABLE agent_tasks ADD COLUMN depends_on TEXT"),
+                    ("attempts", "ALTER TABLE agent_tasks ADD COLUMN attempts INTEGER"),
+                ):
+                    if column not in task_columns:
+                        conn.execute(text(ddl))
 
 
 def reset_engine() -> None:
