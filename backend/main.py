@@ -355,12 +355,12 @@ def _current_user(
 
 
 def _current_owner(user: User = Depends(_current_user)) -> User:
-    """Memory endpoints are owner-only (Phase 5): the owner's memory is
-    the owner's data; a non-owner account gets 403, not a silent peek."""
+    """Owner-only endpoints (memory, agents, persona admin): the owner's
+    data and controls; a non-owner account gets 403, not a silent peek."""
     if not user.is_owner:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only the owner may access memory.",
+            detail="Only the owner may perform this action.",
         )
     return user
 
