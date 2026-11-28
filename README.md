@@ -1,47 +1,103 @@
-# Unique AI — Clean Rebuild
+# UNIQUE AI
 
-Simple, clean version. No monorepo, no pnpm workspace, no TypeScript build step.
+A complete, functional, professional desktop AI assistant — built per
+**Master Plan 1** («UNIQUE AI — MASTER DEVELOPMENT & COMPLETE CODING FILE»,
+`files/master-plan-1-unique-ai-development.md`, 19 sections, phases 1–14).
 
-## Structure
+Two AI personalities — **UNIQUE** (male) and **UNICA** (female) — with
+shared memory, coordinating seven agents: **ORION** (Research), **NOVA**
+(Web Search), **PIXEL** (Social Media), **ATLAS** (Files/Documents),
+**NEXUS** (Coding), **QUANTUM** (Data Analysis), **CHRONOS** (Scheduling).
+Names are specialties, not restrictions: every agent can do every task.
+
+## Project structure (plan §14)
 
 ```
-unique-ai-clean/
-├── package.json          # root scripts
-├── .replit               # Replit config (nodejs-24)
-├── server/
-│   ├── package.json      # express + cors only
-│   └── index.js          # API + static file server (plain JS)
-└── client/
-    ├── package.json      # React + Vite + Tailwind + shadcn deps
-    ├── vite.config.js    # simple config, builds to ../server/dist
-    ├── index.html        # title: "Unique AI"
-    └── src/              # frontend source (Unique AI branding, avatar, voice)
-    └── public/           # boy-avatar.webp, favicon.svg, robots.txt
+UNIQUE-AI/
+├── frontend/        # Desktop dashboard (Phase 9: React + TypeScript, Electron)
+├── backend/         # Python + FastAPI backend (this phase)
+│   ├── main.py          # app factory, /health, /api/auth/*
+│   └── requirements.txt # pinned dependencies
+├── core_brain/      # Central reasoning + orchestration (Phase 3)
+├── personalities/   # UNIQUE + UNICA (Phase 4)
+├── voice/           # STT/TTS, Urdu, streaming, VAD (Phase 11)
+├── memory/          # Shared memory services (Phase 5)
+├── agents/          # ORION…CHRONOS (Phase 6)
+├── browser/         # Per-agent live workspaces, Playwright (Phase 8)
+├── task_engine/     # Task distribution + collaboration (Phase 7)
+├── integrations/    # WhatsApp/Facebook/Instagram/TikTok/YouTube/Gmail/Drive/Calendar (Phase 12)
+├── world_map/       # MapLibre interactive world map (Phase 10)
+├── security/        # Auth, argon2id hashing, Fernet secrets, audit log (this phase)
+├── database/        # SQLite layer via SQLAlchemy (this phase; PostgreSQL later)
+├── tests/           # pytest unit + API tests (this phase)
+├── deployment/      # Electron packaging (Phase 14)
+├── documentation/   # Installation + configuration guides
+├── config/          # Environment-based settings
+├── README.md
+└── .env.example
 ```
 
-## Setup (on Replit)
+## Status — Phase 2 complete (structure + SQLite + auth)
 
-1. Upload/extract this tarball to the repl root.
-2. Add secret: `GEMINI_API_KEY` = your Gemini API key.
-3. Run in Shell:
-   ```
-   npm run install:all
-   npm run build
-   npm start
-   ```
-4. The app serves on `PORT` (Replit sets it automatically).
+- [x] Phase 1 — Inspect + feasibility report (see `files/master-plan-1-feasibility-report.md`)
+- [x] **Phase 2 — Project structure, SQLite database, owner authentication**
+- [ ] Phase 3 — UNIQUE CORE BRAIN + AI provider interface
+- [ ] Phase 4 — UNIQUE + UNICA personalities
+- [ ] Phase 5 — Shared memory
+- [ ] Phase 6 — Seven agents
+- [ ] Phase 7 — Task distribution engine
+- [ ] Phase 8 — Seven live browser workspaces
+- [ ] Phase 9 — Desktop dashboard + avatars
+- [ ] Phase 10 — Interactive world map (MapLibre)
+- [ ] Phase 11 — Voice system
+- [ ] Phase 12 — Integrations
+- [ ] Phase 13 — Security, emergency stop, logs, backups
+- [ ] Phase 14 — Automated tests, bug fixes, installation
 
-## API
+## Phase 2 — what was built
 
-- `POST /api/openai/chat` — body `{messages:[{role,content}]}` → `{text}`
-- `POST /api/openai/speech` — body `{text}` → `{audioBase64, mimeType}`
-- `GET /api/healthz` → `{status:"ok"}`
+- **SQLite database** (`database/`): SQLAlchemy 2.0 models for users,
+  sessions, memories (short/long-term, per persona), conversations +
+  messages, preferences, projects, agent tasks, audit logs — all with
+  created/updated timestamps. `python -m database.init_db` creates the DB.
+  The same models work against PostgreSQL later by changing `DATABASE_URL`.
+- **Authentication** (`security/` + `backend/main.py`): owner registration
+  (first account = owner), login, logout, bearer session tokens with
+  expiry (only the token hash is stored), argon2id password hashing
+  (scrypt fallback documented in `security/hashing.py`), password policy
+  (minimum 8 characters, at least one letter and one digit), audit-log
+  entries for every auth event, and Fernet-encrypted secrets storage
+  (key from `UNIQUE_AI_SECRET_KEY` only — never hardcoded).
+- **Tests** (`tests/`): pytest — database CRUD + constraints, auth service
+  + HTTP API (register, login, wrong password, expiry, logout, audit log).
+
+## Quick start (development)
+
+See `documentation/installation.md` and `documentation/configuration.md`.
+
+```bash
+cp .env.example .env   # then set UNIQUE_AI_SECRET_KEY (see .env.example)
+python3 -m venv .venv
+.venv/bin/pip install -r backend/requirements.txt
+.venv/bin/python -m database.init_db
+.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8000
+# Tests:
+.venv/bin/python -m pytest tests/ -v
+```
 
 ## Notes
 
-- The system prompt (Unique AI identity, male grammar, Devanagari ban) is
-  locked in `server/index.js` — do not reword.
-- The boy auto-speaks every assistant reply via Gemini TTS (Fenrir male voice),
-  with browser-voice fallback.
-- Voice website commands ("یوٹیوب کھولو" etc.) are in `client/src/lib/voice-commands.ts`.
-- Conversations are stored in browser localStorage only.
+- **Old app fallback:** the previous web app (`client/` + `server/`,
+  Node/Express) is still in this branch, untouched by Phase 2 — it is the
+  runnable fallback until its replacement lands in later phases. It is
+  removed phase by phase as each replacement is built and verified
+  (see `files/master-plan-1-change-report.md` §5). The old README's API
+  notes (`/api/openai/chat`, `/api/openai/speech`, `/api/healthz`) describe
+  that old Node server, not the new Python backend.
+- **Branch:** work happens on branch `master-plan-1` only. `main` and
+  `stonic-feel-phase1` are never touched; nothing is pushed without the
+  user's say-so.
+- **Secrets:** never put an API key or password in chat or in a committed
+  file. The Gemini key is entered by the owner in the app's Settings.
+- **24/7 operation** requires a powered computer/server, internet and
+  available service providers (plan §2).

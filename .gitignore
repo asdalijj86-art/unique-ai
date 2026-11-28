@@ -5,4 +5,15 @@ server/dist/
 # for per-user key encryption, and the security log live here.
 .env
 .env.*
+!.env.example
 server/data/
+
+# Master Plan 1 — Python backend (Phase 2)
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# SQLite databases hold user data — never commit them.
+*.db
+*.sqlite3
+database/*.db
