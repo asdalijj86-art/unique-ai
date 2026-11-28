@@ -50,10 +50,22 @@ class MockProvider(BaseProvider):
         lowered = user_text.lower()
         # A couple of deterministic facts so tests can assert on content.
         if "capital of france" in lowered:
-            return f"{MOCK_LABEL} The capital of France is Paris. (You asked: {user_text!r})"
-        if lowered.strip() in ("hello", "hi", "salam", "assalam o alaikum", "assalamu alaikum"):
-            return f"{MOCK_LABEL} Hello! I am the test-only mock provider. (You asked: {user_text!r})"
-        return f"{MOCK_LABEL} You said: {user_text!r}"
+            reply = f"{MOCK_LABEL} The capital of France is Paris. (You asked: {user_text!r})"
+        elif lowered.strip() in ("hello", "hi", "salam", "assalam o alaikum", "assalamu alaikum"):
+            reply = f"{MOCK_LABEL} Hello! I am the test-only mock provider. (You asked: {user_text!r})"
+        else:
+            reply = f"{MOCK_LABEL} You said: {user_text!r}"
+        # Phase 5: prove recalled memory reached the provider call — when
+        # the brain passes recalled long-term memory in the system prompt,
+        # the mock echoes it back (truncated), so a test can assert the
+        # recall actually happened. A real provider would use the same
+        # system-prompt context to answer from it.
+        for message in messages:
+            if message.role == "system" and "Recalled long-term memories" in (message.content or ""):
+                block = message.content.split("Recalled long-term memories", 1)[1].strip()
+                reply += f"\n(Recalled context used: {block[:500]})"
+                break
+        return reply
 
     def chat(self, messages: list[ChatMessage], **kwargs) -> ChatResponse:
         return ChatResponse(text=self._reply(messages), model=self.model, provider=self.name)

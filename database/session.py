@@ -53,9 +53,25 @@ def new_session(settings: Settings | None = None) -> Session:
 
 
 def init_db(settings: Settings | None = None) -> None:
-    """Create all tables (no-op if they already exist)."""
+    """Create all tables (no-op if they already exist).
+
+    Also applies the lightweight Phase 5 migration for SQLite databases
+    created before it: if the ``memories`` table has no ``project_id``
+    column, it is added with ALTER TABLE (SQLite supports ADD COLUMN;
+    the column is nullable, so existing rows are unaffected). Other
+    dialects (PostgreSQL later) get the column from create_all on a
+    fresh database; migrating an existing PostgreSQL database is a
+    Phase 14 deployment concern, not done silently here.
+    """
+    from sqlalchemy import text
+
     engine = get_engine(settings)
     Base.metadata.create_all(bind=engine)
+    if engine.dialect.name == "sqlite":
+        with engine.begin() as conn:
+            columns = [row[1] for row in conn.execute(text("PRAGMA table_info(memories)"))]
+            if columns and "project_id" not in columns:
+                conn.execute(text("ALTER TABLE memories ADD COLUMN project_id INTEGER"))
 
 
 def reset_engine() -> None:

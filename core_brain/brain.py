@@ -51,6 +51,11 @@ class BrainResult:
     persona: str
     plan: Plan
     tools_used: list[str] = field(default_factory=list)
+    # Phase 5 (plan §9): the long-term memories recalled for this turn
+    # (as plain dicts, from memory/service.py) and how many recent
+    # conversation turns were passed in as short-term context.
+    recalled_memories: list[dict] = field(default_factory=list)
+    recent_turns: int = 0
 
 
 class CoreBrain:
@@ -102,8 +107,21 @@ class CoreBrain:
         message: str,
         persona: str = "unica",
         is_owner: bool = False,
+        memory_context: str = "",
+        recalled_memories: list[dict] | None = None,
+        recent_context: list[dict] | None = None,
     ) -> BrainResult:
-        """Run one turn: understand → plan → tools → provider answer."""
+        """Run one turn: understand → plan → tools → provider answer.
+
+        Phase 5 (plan §9): ``memory_context`` is the recalled long-term
+        memory text (built by the caller from
+        ``MemoryService.recall_long_term``) and ``recent_context`` the
+        last turns of this conversation (``MemoryService.recent_context``)
+        — both are included in the provider call, and the recalled
+        memories are reported back on the result so the caller (and the
+        API response) can say exactly what was recalled. With no memory
+        passed in, the turn behaves exactly as before.
+        """
         if not (message or "").strip():
             raise BrainError("Message must not be empty.")
         try:
@@ -129,6 +147,20 @@ class CoreBrain:
             f"step {i}: {step.title} ({step.agent})" for i, step in enumerate(plan.steps)
         )
         system_prompt += f"\n\nPlan ({detected_intent}): {plan_summary}."
+        # Phase 5: recalled long-term memory + recent conversation turns
+        # go into the provider call as context (never as invented facts).
+        if memory_context:
+            system_prompt += (
+                "\n\nRecalled long-term memories (use them if relevant; "
+                "do not invent facts beyond them):\n" + memory_context
+            )
+        recent_turns = recent_context or []
+        if recent_turns:
+            lines = "\n".join(
+                f"- {turn.get('role', '')}: {turn.get('content', '')}"
+                for turn in recent_turns
+            )
+            system_prompt += "\n\nRecent conversation (most recent last):\n" + lines
 
         messages = [
             ChatMessage(role="system", content=system_prompt),
@@ -142,6 +174,8 @@ class CoreBrain:
             persona=persona,
             plan=plan,
             tools_used=tools_used,
+            recalled_memories=list(recalled_memories or []),
+            recent_turns=len(recent_turns) // 2 + len(recent_turns) % 2,
         )
 
     def _run_tool_steps(

@@ -37,13 +37,13 @@ UNIQUE-AI/
 └── .env.example
 ```
 
-## Status — Phases 2–4 complete
+## Status — Phases 2–5 complete
 
 - [x] Phase 1 — Inspect + feasibility report (see `files/master-plan-1-feasibility-report.md`)
 - [x] **Phase 2 — Project structure, SQLite database, owner authentication**
 - [x] **Phase 3 — UNIQUE CORE BRAIN + AI provider interface** (see `documentation/core-brain.md`)
 - [x] **Phase 4 — UNIQUE + UNICA personalities** (see `documentation/personas.md`)
-- [ ] Phase 5 — Shared memory
+- [x] Phase 5 — Shared memory (see `documentation/memory.md`)
 - [ ] Phase 6 — Seven agents
 - [ ] Phase 7 — Task distribution engine
 - [ ] Phase 8 — Seven live browser workspaces
@@ -70,6 +70,34 @@ UNIQUE-AI/
   (key from `UNIQUE_AI_SECRET_KEY` only — never hardcoded).
 - **Tests** (`tests/`): pytest — database CRUD + constraints, auth service
   + HTTP API (register, login, wrong password, expiry, logout, audit log).
+
+- [x] **Phase 5 — Shared memory** (see `documentation/memory.md`)
+
+## Phase 5 — what was built
+
+- **Memory service** (`memory/service.py`): long-term memory (notes /
+  learnings / preferences / facts, per-persona and shared), short-term
+  memory (recent conversation turns, read back from the messages the
+  brain already persists), conversation history, preferences, project
+  memory (notes linked by `Memory.project_id`), agent task history,
+  LIKE-based ranked search over memories + messages (stopwords dropped,
+  plural/substring matching; FTS5 deliberately not used — it is
+  SQLite-only and the plan requires PostgreSQL portability), audited
+  edit/delete, JSON export + Fernet-encrypted backup (plaintext with
+  `"encrypted": false` when no key is configured — never claimed
+  otherwise) + deterministic merge-or-replace import with per-section
+  counts.
+- **Brain recall**: `POST /api/brain/chat` recalls up to 5 relevant
+  long-term memories + the last 6 conversation turns, passes both into
+  the provider call, and reports `recalled_memories` + `recent_turns`
+  in the response. The mock provider echoes recalled context in its
+  answer, proving the recall reached the model. Live Gemini recall is
+  UNTESTED (no API key in this VM).
+- **API** (`backend/main.py`): all `/api/memory/*` endpoints, owner-only
+  (non-owner → 403); unknown IDs → 404, bad input → 400.
+- **Old memory untouched**: the old app's vault/JSON stores are never
+  read, migrated or deleted — the new SQLite memory starts empty.
+- **Tests** (`tests/`): 40 new memory + brain-recall tests. Full suite: 126 passed.
 
 ## Phase 4 — what was built
 

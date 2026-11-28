@@ -14,8 +14,18 @@ Phase 3 (Core Brain) and Phase 4 (personas) add:
 - GET  /api/personas/current — the active persona
 - POST /api/personas/switch — owner-only persona switch (lossless)
 
-Later phases add the agents, memory, voice, map and integration routes
-to this same app.
+Phase 5 (shared memory, plan §9) adds:
+- GET/POST /api/memory, PATCH/DELETE /api/memory/{id} — long-term memory
+- GET  /api/memory/search — ranked search over memories + messages
+- GET  /api/memory/conversations (+/{id}) — conversation history
+- GET/PUT /api/memory/preferences — user preferences
+- GET/POST /api/memory/projects/{id}/notes — project memory
+- GET  /api/memory/agent-tasks — agent task history
+- GET  /api/memory/export — full JSON export
+- GET  /api/memory/backup — Fernet-encrypted backup (plaintext if no key)
+- POST /api/memory/import — restore from an export/backup (merge/replace)
+All memory endpoints are owner-only. /api/brain/chat recalls relevant
+long-term memory + recent conversation turns and reports what it recalled.
 """
 
 from __future__ import annotations
@@ -35,8 +45,24 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config.settings import Settings, get_settings
 from core_brain.brain import BrainError, CoreBrain
 from core_brain.providers import describe_providers, provider_chain
-from database.models import AgentTask, Conversation, ConversationMessage, User
+from database.models import (
+    AgentTask,
+    Conversation,
+    ConversationMessage,
+    Memory,
+    Project,
+    User,
+)
 from database.session import get_db, init_db
+from memory.service import (
+    MemoryDecryptionError,
+    MemoryNotFound,
+    MemoryService,
+    MemoryValidationError,
+    export_memory,
+    import_memory,
+    make_backup,
+)
 from personalities import get_persona, is_valid_persona, list_personas
 from personalities.service import get_active_persona, set_active_persona
 from security.audit import write_audit_log
@@ -121,6 +147,17 @@ class BrainSubtaskResponse(BaseModel):
     status: str
 
 
+class MemoryResponse(BaseModel):
+    id: int
+    persona: str
+    kind: str
+    title: str
+    content: str
+    project_id: int | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
 class BrainChatResponse(BaseModel):
     conversation_id: int
     answer: str
@@ -130,6 +167,116 @@ class BrainChatResponse(BaseModel):
     plan: dict
     subtasks: list[BrainSubtaskResponse]
     tools_used: list[str]
+    # Phase 5: which long-term memories were recalled for this turn, and
+    # how many recent conversation turns were passed in as context.
+    recalled_memories: list[MemoryResponse] = []
+    recent_turns: int = 0
+
+
+class MemoryCreateRequest(BaseModel):
+    content: str = Field(..., min_length=1, max_length=20000)
+    kind: str = Field(default="note", max_length=16)
+    persona: str = Field(default="shared", max_length=16)
+    title: str = Field(default="", max_length=256)
+
+
+class MemoryUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=256)
+    content: str | None = Field(default=None, min_length=1, max_length=20000)
+    kind: str | None = Field(default=None, max_length=16)
+    persona: str | None = Field(default=None, max_length=16)
+
+
+class MemorySearchHit(BaseModel):
+    id: int
+    persona: str | None = None
+    kind: str | None = None
+    title: str | None = None
+    content: str
+    project_id: int | None = None
+    score: int
+    created_at: str | None = None
+
+
+class MessageSearchHit(BaseModel):
+    id: int
+    conversation_id: int
+    conversation_persona: str | None = None
+    role: str
+    content: str
+    score: int
+    created_at: str | None = None
+
+
+class MemorySearchResponse(BaseModel):
+    query: str
+    memories: list[MemorySearchHit]
+    messages: list[MessageSearchHit]
+
+
+class ConversationSummaryResponse(BaseModel):
+    id: int
+    persona: str
+    title: str
+    message_count: int
+    last_message: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class ConversationMessageResponse(BaseModel):
+    id: int
+    role: str
+    content: str
+    created_at: str | None = None
+
+
+class ConversationDetailResponse(BaseModel):
+    id: int
+    persona: str
+    title: str
+    created_at: str | None = None
+    updated_at: str | None = None
+    messages: list[ConversationMessageResponse]
+
+
+class PreferenceResponse(BaseModel):
+    key: str
+    value: str
+
+
+class PreferenceSetRequest(BaseModel):
+    value: str = Field(default="", max_length=20000)
+
+
+class ProjectNoteCreateRequest(BaseModel):
+    content: str = Field(..., min_length=1, max_length=20000)
+    title: str = Field(default="", max_length=256)
+    persona: str = Field(default="shared", max_length=16)
+
+
+class AgentTaskResponse(BaseModel):
+    id: int
+    agent_name: str
+    title: str
+    status: str
+    payload: str
+    result: str
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class ImportRequest(BaseModel):
+    mode: str = Field(default="merge", max_length=16)
+    # Either "data" (an export document) or "backup" (a backup envelope).
+    data: dict | None = None
+    backup: dict | None = None
+
+
+class ImportResponse(BaseModel):
+    mode: str
+    counts: dict
+    skipped_reasons: list[str]
 
 
 class ProviderResponse(BaseModel):
@@ -160,6 +307,54 @@ def _current_user(
     if user is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired session.")
     return user
+
+
+def _current_owner(user: User = Depends(_current_user)) -> User:
+    """Memory endpoints are owner-only (Phase 5): the owner's memory is
+    the owner's data; a non-owner account gets 403, not a silent peek."""
+    if not user.is_owner:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the owner may access memory.",
+        )
+    return user
+
+
+def _iso(value) -> str | None:
+    if value is None:
+        return None
+    from datetime import timezone as _tz
+
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=_tz.utc)
+    return value.isoformat()
+
+
+def _memory_response(row: Memory) -> MemoryResponse:
+    return MemoryResponse(
+        id=row.id,
+        persona=row.persona,
+        kind=row.kind,
+        title=row.title,
+        content=row.content,
+        project_id=row.project_id,
+        created_at=_iso(row.created_at),
+        updated_at=_iso(row.updated_at),
+    )
+
+
+def _memory_service(user: User, db: SASession) -> MemoryService:
+    return MemoryService(db, user.id)
+
+
+def _memory_error_to_http(exc: Exception) -> HTTPException:
+    if isinstance(exc, MemoryNotFound):
+        return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    if isinstance(exc, MemoryDecryptionError):
+        return HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        )
+    return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -311,6 +506,241 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             previous_persona=previous,
         )
 
+    # --- Shared memory (Phase 5, plan §9) --------------------------------
+    # All memory endpoints are owner-only (403 for a non-owner account).
+
+    @app.get("/api/memory", response_model=list[MemoryResponse])
+    def list_memories_route(
+        persona: str | None = None,
+        kind: str | None = None,
+        limit: int = 100,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            rows = _memory_service(user, db).list_memories(
+                persona=persona, kind=kind, limit=limit
+            )
+        except MemoryValidationError as exc:
+            raise _memory_error_to_http(exc) from exc
+        return [_memory_response(row) for row in rows]
+
+    @app.post("/api/memory", response_model=MemoryResponse, status_code=status.HTTP_201_CREATED)
+    def create_memory_route(
+        req: MemoryCreateRequest,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            row = _memory_service(user, db).create_memory(
+                content=req.content,
+                kind=req.kind,
+                persona=req.persona,
+                title=req.title,
+            )
+        except MemoryValidationError as exc:
+            raise _memory_error_to_http(exc) from exc
+        return _memory_response(row)
+
+    @app.get("/api/memory/search", response_model=MemorySearchResponse)
+    def search_memory_route(
+        q: str | None = None,
+        persona: str | None = None,
+        limit: int = 20,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        if not (q or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Query parameter 'q' must not be empty.",
+            )
+        try:
+            result = _memory_service(user, db).search(q, persona=persona, limit=limit)
+        except MemoryValidationError as exc:
+            raise _memory_error_to_http(exc) from exc
+        return MemorySearchResponse(
+            query=q,
+            memories=[MemorySearchHit(**hit) for hit in result["memories"]],
+            messages=[MessageSearchHit(**hit) for hit in result["messages"]],
+        )
+
+    @app.patch("/api/memory/{memory_id}", response_model=MemoryResponse)
+    def update_memory_route(
+        memory_id: int,
+        req: MemoryUpdateRequest,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            row = _memory_service(user, db).update_memory(
+                memory_id,
+                title=req.title,
+                content=req.content,
+                kind=req.kind,
+                persona=req.persona,
+            )
+        except (MemoryNotFound, MemoryValidationError) as exc:
+            raise _memory_error_to_http(exc) from exc
+        return _memory_response(row)
+
+    @app.delete("/api/memory/{memory_id}")
+    def delete_memory_route(
+        memory_id: int,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            _memory_service(user, db).delete_memory(memory_id)
+        except MemoryNotFound as exc:
+            raise _memory_error_to_http(exc) from exc
+        return {"deleted": memory_id}
+
+    @app.get("/api/memory/conversations", response_model=list[ConversationSummaryResponse])
+    def list_conversations_route(
+        limit: int = 50,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return [
+            ConversationSummaryResponse(**entry)
+            for entry in _memory_service(user, db).list_conversations(limit=limit)
+        ]
+
+    @app.get("/api/memory/conversations/{conversation_id}", response_model=ConversationDetailResponse)
+    def get_conversation_route(
+        conversation_id: int,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            detail = _memory_service(user, db).get_conversation(conversation_id)
+        except MemoryNotFound as exc:
+            raise _memory_error_to_http(exc) from exc
+        return ConversationDetailResponse(**detail)
+
+    @app.get("/api/memory/preferences", response_model=list[PreferenceResponse])
+    def list_preferences_route(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return [
+            PreferenceResponse(key=row.key, value=row.value)
+            for row in _memory_service(user, db).list_preferences()
+        ]
+
+    @app.put("/api/memory/preferences/{key}", response_model=PreferenceResponse)
+    def set_preference_route(
+        key: str,
+        req: PreferenceSetRequest,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            row = _memory_service(user, db).set_preference(key, req.value)
+        except MemoryValidationError as exc:
+            raise _memory_error_to_http(exc) from exc
+        return PreferenceResponse(key=row.key, value=row.value)
+
+    @app.get("/api/memory/projects/{project_id}/notes", response_model=list[MemoryResponse])
+    def list_project_notes_route(
+        project_id: int,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            rows = _memory_service(user, db).list_project_notes(project_id)
+        except MemoryNotFound as exc:
+            raise _memory_error_to_http(exc) from exc
+        return [_memory_response(row) for row in rows]
+
+    @app.post("/api/memory/projects/{project_id}/notes", response_model=MemoryResponse, status_code=status.HTTP_201_CREATED)
+    def add_project_note_route(
+        project_id: int,
+        req: ProjectNoteCreateRequest,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            row = _memory_service(user, db).add_project_note(
+                project_id,
+                content=req.content,
+                title=req.title,
+                persona=req.persona,
+            )
+        except (MemoryNotFound, MemoryValidationError) as exc:
+            raise _memory_error_to_http(exc) from exc
+        return _memory_response(row)
+
+    @app.get("/api/memory/agent-tasks", response_model=list[AgentTaskResponse])
+    def list_agent_tasks_route(
+        agent: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        rows = _memory_service(user, db).agent_task_history(
+            agent_name=agent, status=status, limit=limit
+        )
+        return [
+            AgentTaskResponse(
+                id=row.id,
+                agent_name=row.agent_name,
+                title=row.title,
+                status=row.status,
+                payload=row.payload,
+                result=row.result,
+                created_at=_iso(row.created_at),
+                updated_at=_iso(row.updated_at),
+            )
+            for row in rows
+        ]
+
+    @app.get("/api/memory/export")
+    def export_memory_route(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        from security.audit import write_audit_log as _audit
+
+        document = export_memory(db, user.id)
+        _audit(
+            db,
+            "memory.export",
+            user_id=user.id,
+            detail=f"Memory exported ({len(document['memories'])} memories, "
+            f"{len(document['conversations'])} conversations).",
+        )
+        return document
+
+    @app.get("/api/memory/backup")
+    def backup_memory_route(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return make_backup(db, user.id)
+
+    @app.post("/api/memory/import", response_model=ImportResponse)
+    def import_memory_route(
+        req: ImportRequest,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        payload = req.backup if req.backup is not None else req.data
+        if payload is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Import body must include 'data' (an export document) or 'backup' (a backup envelope).",
+            )
+        try:
+            result = import_memory(db, user.id, payload, mode=req.mode)
+        except MemoryValidationError as exc:
+            raise _memory_error_to_http(exc) from exc
+        except MemoryDecryptionError as exc:
+            raise _memory_error_to_http(exc) from exc
+        return ImportResponse(**result)
+
     # --- Core Brain (Phase 3, plan §8) -----------------------------------
 
     @app.get("/api/brain/providers", response_model=list[ProviderResponse])
@@ -368,7 +798,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 settings=settings,
                 documents_base_dir=repo_root,
             )
-            result = brain.chat(req.message, persona=persona, is_owner=user.is_owner)
+            # Phase 5 (plan §9): recall relevant long-term memory + the
+            # recent turns of this conversation, and pass both into the
+            # provider call. The mock provider echoes recalled context in
+            # its answer, proving the recall reached the model.
+            memory_service = MemoryService(db, user.id)
+            recalled_rows = memory_service.recall_long_term(
+                req.message, persona=persona, limit=5
+            )
+            recent_messages = memory_service.recent_context(conversation.id, turns=6)
+            memory_context = "\n".join(
+                f"- [{row.kind}] {(row.title + ': ') if row.title else ''}{row.content}"
+                for row in recalled_rows
+            )
+            result = brain.chat(
+                req.message,
+                persona=persona,
+                is_owner=user.is_owner,
+                memory_context=memory_context,
+                recalled_memories=[
+                    {
+                        "id": row.id,
+                        "persona": row.persona,
+                        "kind": row.kind,
+                        "title": row.title,
+                        "content": row.content,
+                        "project_id": row.project_id,
+                        "created_at": _iso(row.created_at),
+                        "updated_at": _iso(row.updated_at),
+                    }
+                    for row in recalled_rows
+                ],
+                recent_context=[
+                    {"role": m.role, "content": m.content} for m in recent_messages
+                ],
+            )
         except BrainError as exc:
             db.rollback()
             raise HTTPException(
@@ -414,6 +878,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             plan=result.plan.as_dict(),
             subtasks=subtasks,
             tools_used=result.tools_used,
+            recalled_memories=[
+                MemoryResponse(
+                    id=entry["id"],
+                    persona=entry["persona"],
+                    kind=entry["kind"],
+                    title=entry["title"],
+                    content=entry["content"],
+                    project_id=entry.get("project_id"),
+                    created_at=entry.get("created_at"),
+                    updated_at=entry.get("updated_at"),
+                )
+                for entry in result.recalled_memories
+            ],
+            recent_turns=result.recent_turns,
         )
 
     return app

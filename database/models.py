@@ -94,9 +94,12 @@ class Session(Base):
 class Memory(Base, TimestampMixin):
     """Short-term or long-term memory, scoped to a persona (plan §9).
 
-    ``persona`` is ``"unique"`` or ``"unica"``; ``kind`` is ``"short_term"``
-    or ``"long_term"``. Content is stored as text; encrypted-at-rest
-    handling for sensitive memories is a Phase 5 concern.
+    ``persona`` is ``"unique"``, ``"unica"`` or ``"shared"`` (Phase 5:
+    shared rows are visible to both personas); ``kind`` is a long-term
+    kind (``note`` / ``learning`` / ``preference`` / ``fact``) or the
+    legacy Phase 2 ``"short_term"`` / ``"long_term"``. Content is stored
+    as text; encrypted-at-rest handling for sensitive memories is a
+    Phase 5 concern (backups are Fernet-encrypted — see memory/service.py).
     """
 
     __tablename__ = "memories"
@@ -107,6 +110,12 @@ class Memory(Base, TimestampMixin):
     kind: Mapped[str] = mapped_column(String(16), nullable=False, default="short_term")
     title: Mapped[str] = mapped_column(String(256), nullable=False, default="")
     content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # Optional link to a project (Phase 5 project memory). NULL = not
+    # attached to any project. Added in Phase 5; databases created before
+    # it gain the column via the lightweight migration in init_db().
+    project_id: Mapped[int | None] = mapped_column(
+        ForeignKey("projects.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
     user: Mapped["User"] = relationship("User", back_populates="memories")
 
