@@ -27,7 +27,7 @@ UNIQUE-AI/
 ├── task_engine/     # Task distribution + collaboration (Phase 7)
 ├── integrations/    # WhatsApp/Facebook/Instagram/TikTok/YouTube/Gmail/Drive/Calendar (Phase 12)
 ├── world_map/       # MapLibre interactive world map (Phase 10)
-├── security/        # Auth, argon2id hashing, Fernet secrets, audit log (this phase)
+├── security/        # Auth, argon2id hashing, Fernet secrets, audit log, agent permissions, Master Lock, WebAuthn biometrics, full-app backup (Phases 2 + 13)
 ├── database/        # SQLite layer via SQLAlchemy (this phase; PostgreSQL later)
 ├── tests/           # pytest unit + API tests (this phase)
 ├── deployment/      # Electron packaging (Phase 14)
@@ -51,7 +51,7 @@ UNIQUE-AI/
 - [x] Phase 10 — Interactive world map (MapLibre) (see `documentation/map.md`)
 - [x] Phase 11 — Voice system (see `documentation/voice.md`)
 - [x] Phase 12 — Integrations (see `documentation/integrations.md`)
-- [ ] Phase 13 — Security, emergency stop, logs, backups
+- [x] Phase 13 — Security, emergency stop, logs, backups (see `documentation/security.md`)
 - [ ] Phase 14 — Automated tests, bug fixes, installation
 
 ## Phase 2 — what was built
@@ -135,6 +135,55 @@ UNIQUE-AI/
   Test buttons and draft/confirm controls. See
   `documentation/integrations.md`.
 - **Tests** (`tests/`): 27 new integration tests. Full suite: 300 passed.
+
+## Phase 13 — what was built
+
+- **Agent permissions** (`security/permissions.py`): six permissions
+  (browse, send/publish, files, integrations, voice, tasks) per agent,
+  all granted by default, owner-only changes via
+  `GET/POST /api/security/agents/{agent}/permissions` (confirmation
+  required). Enforced at the point of action: task engine (per-subtask,
+  retried once with a permitted agent, then an honest failure), agent
+  task creation, workspace navigate/search (the workspace's agent),
+  integration draft/confirm (agent context). Refusals are 403 + a
+  `security.permission_denied` audit row.
+- **Audit logs** (`security/audit.py` + `GET /api/security/audit`):
+  every sensitive action now writes a row — logins, persona switches,
+  settings/voice changes, integration draft/confirm/test/read,
+  workspace navigate/search/close, backups, permission changes,
+  emergency stop/unlock, deletions. Paginated, filterable by
+  event/user. The dashboard Security panel shows the recent trail.
+- **Secure backup + restore** (`security/backup.py`):
+  `GET /api/security/backup` (full app: memory, permissions, voice
+  settings, integration metadata — never credential values;
+  Fernet-encrypted when a key is set, honestly plaintext otherwise)
+  and `POST /api/security/restore` (needs `confirm: true` + the
+  backup's own id; merge/replace stated explicitly).
+- **Master Lock** (`security/lock.py`): one owner-only action
+  (`POST /api/security/emergency-stop`) closes all seven workspaces,
+  halts the task engine and locks the app — mutating APIs refuse with
+  423 until `POST /api/security/unlock`. The lock survives a restart
+  (stored in preferences). The dashboard shows a red banner while
+  locked.
+- **Confirmation before destructive actions**: memory/conversation
+  delete, workspace close-all (`POST /api/workspaces/close-all`),
+  permission changes, backup restore, emergency stop/unlock and
+  biometric removal all require an explicit confirmation and are
+  audited; calls without it are refused.
+- **Agents can never touch security**: any request carrying an
+  `X-Agent-Name` header is refused (403 + `security.agent_refused`)
+  on every `/api/security/*` endpoint, persona switch, settings and
+  chat — proven by a test that attempts exactly that.
+- **Biometrics** (`security/webauthn.py`): optional WebAuthn platform
+  authenticator as a second factor after password login — real
+  ceremony verification (challenge, origin, RP ID hash, ES256
+  signature, signature counter) with a minimal CBOR codec and no new
+  dependency. Live verification on a real device is UNTESTED in this
+  VM (no authenticator hardware); the dashboard honestly reports
+  "not supported on this device" there, and the ceremony code is
+  unit-tested with real P-256 keys. See `documentation/security.md`.
+- **Tests**: 29 new security tests; behaviour verification
+  `scripts/verify_security.py` 51/51.
 
 ## Quick start (development)
 

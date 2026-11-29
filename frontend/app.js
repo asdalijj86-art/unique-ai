@@ -664,8 +664,10 @@
         "<dt>Active sessions</dt><dd>" + s.counts.active_sessions + "</dd>" +
         "<dt>Audit events</dt><dd>" + s.counts.audit_events + "</dd>" +
         "<dt>Stored secrets encrypted</dt><dd>" + (s.secrets_encrypted ? "Yes" : "No key set") + "</dd>" +
+        "<dt>Master Lock</dt><dd>" + (s.locked ? "ON — changes locked" : "Off") + "</dd>" +
         "<dt>Conversations</dt><dd>" + s.counts.conversations + "</dd>" +
         "<dt>Open agent tasks</dt><dd>" + s.counts.open_agent_tasks + "</dd>";
+      updateLockBanner({ locked: !!s.locked });
       return api("/api/system/activity?limit=1");
     }).then(function (act) {
       if (act && act.length) {
@@ -926,6 +928,274 @@
         body.appendChild(btn);
       }).catch(function (err) { drawerError(body, err); });
     });
+  }
+
+  /* ---------- security panel (Phase 13, plan §12) ---------- */
+  /* Master Lock, audit trail, full backup/restore, the per-agent
+     permission matrix, and biometric status. Every control calls a
+     real endpoint; destructive actions ask for confirmation first
+     (window.confirm AND confirm=true in the request body). The
+     biometric line reports what THIS browser can actually do:
+     PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+     — in a headless browser without an authenticator that is honestly
+     "not supported on this device", never a fake enrolment. */
+  function openSecurity() {
+    openDrawer("Security — Master Lock", function (body) {
+      var statusLine = document.createElement("p");
+      statusLine.className = "muted";
+      statusLine.textContent = "Loading security status…";
+      body.appendChild(statusLine);
+
+      function refreshLock() {
+        return api("/api/security/status").then(function (s) {
+          if (!s) return;
+          statusLine.textContent = s.locked
+            ? "Master Lock is ON" + (s.locked_at ? " (since " + s.locked_at.slice(0, 19).replace("T", " ") + ")" : "") + (s.locked_by ? " — locked by " + s.locked_by : "") + ". Agent sessions are stopped and changes are locked."
+            : "Master Lock is OFF — the app is working normally.";
+          var lockBtn = $("securityLockBtn");
+          if (lockBtn) {
+            lockBtn.textContent = s.locked ? "Unlock (restore service)" : "Master Lock — stop everything";
+            lockBtn.className = "btn " + (s.locked ? "btn-primary" : "btn-danger");
+          }
+          updateLockBanner(s);
+        });
+      }
+
+      var lockBtn = document.createElement("button");
+      lockBtn.id = "securityLockBtn";
+      lockBtn.className = "btn btn-danger";
+      lockBtn.type = "button";
+      lockBtn.textContent = "Master Lock — stop everything";
+      lockBtn.addEventListener("click", function () {
+        api("/api/security/status").then(function (s) {
+          if (!s) return;
+          if (s.locked) {
+            if (!window.confirm("Unlock UNIQUE AI? Agent sessions and changes will work again.")) return;
+            return api("/api/security/unlock", { method: "POST", body: { confirm: true } })
+              .then(function () { statusLine.textContent = "Unlocked — service restored."; refreshLock(); refreshAll(); });
+          }
+          if (!window.confirm("Engage the Master Lock? This stops ALL agent sessions, closes ALL seven workspaces, and locks every change until you unlock it.")) return;
+          return api("/api/security/emergency-stop", { method: "POST", body: { confirm: true } })
+            .then(function (res) {
+              statusLine.textContent = "Master Lock engaged — " + res.workspaces_closed_count + " workspace(s) were open and are now closed.";
+              refreshLock(); refreshAll();
+            });
+        }).catch(function (err) { drawerError(body, err); });
+      });
+      body.appendChild(lockBtn);
+
+      var auditH = document.createElement("h3");
+      auditH.textContent = "Audit trail — recent security events";
+      body.appendChild(auditH);
+      var auditList = document.createElement("ul");
+      body.appendChild(auditList);
+      api("/api/security/audit?limit=20").then(function (res) {
+        if (!res) return;
+        auditList.innerHTML = "";
+        if (!res.events.length) {
+          auditList.innerHTML = "<li class=\"muted\">No security events recorded yet.</li>";
+          return;
+        }
+        res.events.forEach(function (e) {
+          var li = document.createElement("li");
+          li.textContent = e.event + (e.detail ? " — " + e.detail : "") + (e.created_at ? " (" + e.created_at.slice(0, 19).replace("T", " ") + ")" : "");
+          auditList.appendChild(li);
+        });
+      }).catch(function (err) { drawerError(body, err); });
+
+      var backupH = document.createElement("h3");
+      backupH.textContent = "Backup & restore";
+      body.appendChild(backupH);
+      var backupNote = document.createElement("p");
+      backupNote.className = "muted";
+      backupNote.textContent = "A full backup holds memory, conversations, agent permissions, voice settings and integration metadata — never credential values (those live as environment variables on the server). Restoring needs the backup file AND an explicit confirmation.";
+      body.appendChild(backupNote);
+      var backupRow = document.createElement("div");
+      backupRow.className = "row";
+      var backupBtn = document.createElement("button");
+      backupBtn.className = "btn btn-small";
+      backupBtn.type = "button";
+      backupBtn.textContent = "Download full backup";
+      backupBtn.addEventListener("click", function () {
+        apiBlob("/api/security/backup").then(function (blob) {
+          if (blob) {
+            downloadBlob(blob, "unique-ai-full-backup.json");
+            $("securityMsg").textContent = "Full backup downloaded.";
+          }
+        }).catch(function (err) { $("securityMsg").textContent = "Backup failed: " + err.message; });
+      });
+      backupRow.appendChild(backupBtn);
+      var fileInput = document.createElement("input");
+      fileInput.type = "file";
+      fileInput.accept = "application/json,.json";
+      fileInput.setAttribute("aria-label", "Backup file to restore");
+      backupRow.appendChild(fileInput);
+      var modeSel = document.createElement("select");
+      modeSel.setAttribute("aria-label", "Restore mode");
+      [["merge", "Merge — add what is missing"], ["replace", "Replace — wipe memory & permissions first"]].forEach(function (opt) {
+        var o = document.createElement("option");
+        o.value = opt[0]; o.textContent = opt[1];
+        modeSel.appendChild(o);
+      });
+      backupRow.appendChild(modeSel);
+      var restoreBtn = document.createElement("button");
+      restoreBtn.className = "btn btn-small btn-danger";
+      restoreBtn.type = "button";
+      restoreBtn.textContent = "Restore this backup";
+      restoreBtn.addEventListener("click", function () {
+        var file = fileInput.files && fileInput.files[0];
+        if (!file) { $("securityMsg").textContent = "Choose a backup file first."; return; }
+        var reader = new FileReader();
+        reader.onload = function () {
+          var envelope;
+          try { envelope = JSON.parse(reader.result); }
+          catch (e) { $("securityMsg").textContent = "That file is not valid JSON."; return; }
+          if (!window.confirm("Restore this backup (" + modeSel.value + ")? " + (modeSel.value === "replace" ? "Your current memory and agent permissions will be wiped first." : "Missing items will be added; nothing is wiped."))) return;
+          api("/api/security/restore", { method: "POST", body: { backup: envelope, mode: modeSel.value, confirm: true, backup_id: envelope.id || "" } })
+            .then(function (res) {
+              $("securityMsg").textContent = "Restored (" + res.mode + "): " + res.memory.counts.memories.imported + " memories, " + res.permissions_imported + " permissions, " + res.preferences_imported + " preferences. " + res.integrations_note;
+              refreshAll();
+            })
+            .catch(function (err) { $("securityMsg").textContent = "Restore failed: " + err.message; });
+        };
+        reader.readAsText(file);
+      });
+      backupRow.appendChild(restoreBtn);
+      body.appendChild(backupRow);
+      var msg = document.createElement("p");
+      msg.id = "securityMsg";
+      msg.className = "muted";
+      msg.setAttribute("role", "status");
+      body.appendChild(msg);
+
+      var permH = document.createElement("h3");
+      permH.textContent = "Agent permissions";
+      body.appendChild(permH);
+      var permNote = document.createElement("p");
+      permNote.className = "muted";
+      permNote.textContent = "Every agent can do everything by default. Revoke a permission to stop that agent doing it — the task engine, workspaces and integrations refuse with an audit row. Agents can never change their own permissions.";
+      body.appendChild(permNote);
+      var permWrap = document.createElement("div");
+      body.appendChild(permWrap);
+      api("/api/security/agents").then(function (res) {
+        if (!res) return;
+        var defs = res.definitions;
+        var table = document.createElement("table");
+        table.className = "perm-table";
+        var head = "<tr><th>Agent</th>" + Object.keys(defs).map(function (p) { return "<th title=\"" + esc(defs[p].description) + "\">" + esc(defs[p].label) + "</th>"; }).join("") + "</tr>";
+        table.innerHTML = "<thead>" + head + "</thead>";
+        var tbody = document.createElement("tbody");
+        res.agents.forEach(function (agent) {
+          var tr = document.createElement("tr");
+          var nameCell = document.createElement("td");
+          nameCell.textContent = agent.name;
+          tr.appendChild(nameCell);
+          Object.keys(defs).forEach(function (perm) {
+            var td = document.createElement("td");
+            var box = document.createElement("input");
+            box.type = "checkbox";
+            box.checked = !!agent.permissions[perm];
+            box.setAttribute("aria-label", agent.name + " — " + defs[perm].label);
+            box.addEventListener("change", function () {
+              var patch = {};
+              patch[perm] = box.checked;
+              if (!window.confirm((box.checked ? "Grant " : "Revoke ") + defs[perm].label + " for " + agent.name + "?")) {
+                box.checked = !box.checked;
+                return;
+              }
+              api("/api/security/agents/" + agent.name + "/permissions", { method: "POST", body: { permissions: patch, confirm: true } })
+                .then(function (updated) {
+                  if (updated) agent.permissions = updated.permissions;
+                  $("securityMsg").textContent = agent.name + ": " + perm + " is now " + (box.checked ? "granted" : "revoked") + ".";
+                })
+                .catch(function (err) {
+                  box.checked = !box.checked;
+                  $("securityMsg").textContent = "Permission change failed: " + err.message;
+                });
+            });
+            td.appendChild(box);
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        permWrap.appendChild(table);
+      }).catch(function (err) { drawerError(body, err); });
+
+      var bioH = document.createElement("h3");
+      bioH.textContent = "Biometrics (optional second factor)";
+      body.appendChild(bioH);
+      var bioLine = document.createElement("p");
+      bioLine.className = "muted";
+      bioLine.textContent = "Checking this device…";
+      body.appendChild(bioLine);
+      api("/api/security/biometrics").then(function (b) {
+        if (!b) return;
+        var enrolled = b.enrolled_count ? b.enrolled.map(function (c) { return c.name + " (enrolled " + (c.created_at || "").slice(0, 10) + ")"; }).join(", ") : "none enrolled";
+        function platformLine() {
+          if (!window.PublicKeyCredential || !window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable) {
+            return "This browser cannot check for a platform authenticator (WebAuthn unavailable).";
+          }
+          return window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().then(function (ok) {
+            return ok
+              ? "This device HAS a platform authenticator (fingerprint / face / PIN) — you can enrol it below."
+              : "This device has NO platform authenticator — biometrics are not supported on this device.";
+          }).catch(function () {
+            return "Could not check for a platform authenticator on this device.";
+          });
+        }
+        Promise.resolve(platformLine()).then(function (line) {
+          bioLine.textContent = line + " Enrolled: " + enrolled + ". " + b.note;
+        });
+        var enrolBtn = document.createElement("button");
+        enrolBtn.className = "btn btn-small";
+        enrolBtn.type = "button";
+        enrolBtn.textContent = "Enrol this device's authenticator";
+        enrolBtn.addEventListener("click", function () {
+          if (!window.PublicKeyCredential) { $("securityMsg").textContent = "WebAuthn is unavailable in this browser."; return; }
+          api("/api/security/biometrics/register/begin", { method: "POST", body: { name: "This device" } })
+            .then(function (opts) {
+              if (!opts) return;
+              var pub = {
+                rp: opts.rp,
+                user: { id: Uint8Array.from(atob(opts.user.id.replace(/-/g, "+").replace(/_/g, "/")), function (c) { return c.charCodeAt(0); }), name: opts.user.name, displayName: opts.user.displayName },
+                challenge: Uint8Array.from(atob(opts.challenge.replace(/-/g, "+").replace(/_/g, "/")), function (c) { return c.charCodeAt(0); }),
+                pubKeyCredParams: opts.pubKeyCredParams,
+                timeout: opts.timeout,
+                attestation: opts.attestation,
+                authenticatorSelection: opts.authenticatorSelection,
+                excludeCredentials: (opts.excludeCredentials || []).map(function (c) { return { type: c.type, id: Uint8Array.from(atob(c.id.replace(/-/g, "+").replace(/_/g, "/")), function (ch) { return ch.charCodeAt(0); }) }; }),
+              };
+              return navigator.credentials.create({ publicKey: pub });
+            })
+            .then(function (cred) {
+              if (!cred) return;
+              function b64(buf) {
+                var bytes = new Uint8Array(buf);
+                var s = "";
+                bytes.forEach(function (b) { s += String.fromCharCode(b); });
+                return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+              }
+              return api("/api/security/biometrics/register/complete", { method: "POST", body: { credential: { id: cred.id, rawId: b64(cred.rawId), type: cred.type, response: { clientDataJSON: b64(cred.response.clientDataJSON), attestationObject: b64(cred.response.attestationObject) } }, name: "This device" } });
+            })
+            .then(function (res) {
+              if (res) { $("securityMsg").textContent = "Biometric enrolled: " + res.name + "."; openSecurity(); }
+            })
+            .catch(function (err) { $("securityMsg").textContent = "Enrolment failed: " + err.message; });
+        });
+        body.appendChild(enrolBtn);
+      }).catch(function (err) { drawerError(body, err); });
+
+      refreshLock();
+    });
+  }
+  function updateLockBanner(s) {
+    var banner = $("lockBanner");
+    if (!banner) return;
+    banner.hidden = !s.locked;
+    if (s.locked) {
+      $("lockBannerDetail").textContent = (s.locked_by ? "Locked by " + s.locked_by + ". " : "") + (s.locked_at ? "Since " + s.locked_at.slice(0, 19).replace("T", " ") + "." : "");
+    }
   }
 
   /* ---------- integrations (Phase 12, plan §11) ---------- */
@@ -1390,6 +1660,13 @@
   $("voiceStopBtn").addEventListener("click", voiceInterrupt);
   $("profileBtn").addEventListener("click", openProfile);
   $("notificationsBtn").addEventListener("click", openNotifications);
+  $("securityBtn").addEventListener("click", openSecurity);
+  $("lockBannerUnlockBtn").addEventListener("click", function () {
+    if (!window.confirm("Unlock UNIQUE AI? Agent sessions and changes will work again.")) return;
+    api("/api/security/unlock", { method: "POST", body: { confirm: true } })
+      .then(function () { refreshAll(); })
+      .catch(function (err) { alert("Unlock failed: " + err.message); });
+  });
   $("integrationsBtn").addEventListener("click", openIntegrations);
   $("voiceSettingsBtn").addEventListener("click", openVoiceSettings);
   $("settingsBtn").addEventListener("click", openSettings);
@@ -1410,13 +1687,13 @@
   });
   $("closeWorkspacesBtn").addEventListener("click", function () {
     if (!window.confirm("Close all seven agent workspaces? Any open pages will be closed.")) return;
-    var names = ["ORION", "NOVA", "PIXEL", "ATLAS", "NEXUS", "QUANTUM", "CHRONOS"];
-    Promise.all(names.map(function (n) {
-      return api("/api/workspaces/" + n + "/close", { method: "POST" }).catch(function () { return null; });
-    })).then(function () {
-      $("quickControlMsg").textContent = "All workspaces closed.";
-      loadAgents();
-    });
+    api("/api/workspaces/close-all", { method: "POST", body: { confirm: true } })
+      .then(function (res) {
+        if (!res) return;
+        $("quickControlMsg").textContent = "All workspaces closed (" + res.count + " were open).";
+        loadAgents();
+      })
+      .catch(function (err) { $("quickControlMsg").textContent = "Close failed: " + err.message; });
   });
 
   /* ---------- boot ---------- */

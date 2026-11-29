@@ -67,12 +67,18 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session as SASession
 
 from agents.roster import AGENT_NAMES, get_agent, normalize_agent_name
-from agents.service import AgentService
+from agents.service import AgentService, _capability_from_payload
 from core_brain import intent as intent_module
 from core_brain.planning import plan_for
 from database.models import AgentTask, DistributedTask
 from personalities import is_valid_persona
 from security.audit import write_audit_log
+from security.lock import AppLockedError, require_unlocked
+from security.permissions import (
+    deny_audit,
+    has_permission,
+    permission_for_capability,
+)
 
 MAX_REQUEST_CHARS = 10000
 MAX_RESULT_CHARS = 2000
@@ -95,6 +101,11 @@ class EngineValidationError(TaskEngineError):
 
 class DistributedTaskNotFound(TaskEngineError):
     """The requested distributed task does not exist (for this user)."""
+
+
+class EngineLockedError(TaskEngineError):
+    """A distribution was attempted while the Master Lock is on
+    (Phase 13, plan §12). Maps to HTTP 423 at the API layer."""
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -195,7 +206,8 @@ class TaskEngine:
 
     @staticmethod
     def _pick_agent(
-        specialist: str, counts: dict[str, int], exclude: str | None = None
+        specialist: str, counts: dict[str, int], exclude: str | None = None,
+        permission: str | None = None, db=None, user_id: int | None = None,
     ) -> str:
         """Pick who runs a step.
 
@@ -206,8 +218,17 @@ class TaskEngine:
         with the specialist preferred on a tie. ``exclude`` removes one
         agent from consideration (used when reassigning after a failure
         — the agent that just failed never gets the same subtask back).
+        Phase 13: when ``permission`` is given (with ``db``/``user_id``),
+        agents that lack that permission are never picked.
         """
         candidates = [n for n in AGENT_NAMES if n != exclude]
+        if permission is not None and db is not None and user_id is not None:
+            permitted = [
+                n for n in candidates
+                if has_permission(db, user_id, n, permission)
+            ]
+            if permitted:
+                candidates = permitted
         if not candidates:
             raise TaskEngineError("No agent is available to run this subtask.")
         return min(
@@ -283,6 +304,12 @@ class TaskEngine:
         persona = (persona or "unica").strip().lower()
         if not is_valid_persona(persona):
             raise EngineValidationError("persona must be 'unique' or 'unica'.")
+        # Phase 13 (plan §12): the Master Lock halts the task engine —
+        # no new distributed task starts while it is on.
+        try:
+            require_unlocked(self.db, self.user_id)
+        except AppLockedError as exc:
+            raise EngineLockedError(str(exc)) from exc
 
         brain = self._get_brain()
         provider = getattr(brain, "primary_provider", None)
@@ -311,7 +338,16 @@ class TaskEngine:
             specialist = (
                 step.agent if step.agent in AGENT_NAMES else "ORION"
             )
-            chosen = self._pick_agent(specialist, counts)
+            # Phase 13: never assign a step to an agent that lacks the
+            # permission its capability needs.
+            capability = get_agent(specialist).specialty_capability
+            chosen = self._pick_agent(
+                specialist,
+                counts,
+                permission=permission_for_capability(capability),
+                db=self.db,
+                user_id=self.user_id,
+            )
             assignments.append(chosen)
             counts[chosen] = counts.get(chosen, 0) + 1
 
@@ -418,14 +454,29 @@ class TaskEngine:
         ``failed`` → ``reassigned`` (new agent) → ``running`` → ``done``
         | ``failed``.
         """
-        first_error = self._run_once(row, persona=persona, is_owner=is_owner)
+        first_error = self._permission_failure(row)
+        if first_error is None:
+            first_error = self._run_once(row, persona=persona, is_owner=is_owner)
         if first_error is None:
             return
         # Agents help one another: hand the subtask to the least-loaded
         # agent other than the one that just failed — never back to it.
+        # Phase 13: the helper must hold the permission this subtask
+        # needs; a permission refusal is retried with a permitted agent.
         counts = self._workload_snapshot()
         old_agent = row.agent_name
-        helper = self._pick_agent(old_agent, counts, exclude=old_agent)
+        capability = (
+            _capability_from_payload(row.payload)
+            or get_agent(old_agent).specialty_capability
+        )
+        helper = self._pick_agent(
+            old_agent,
+            counts,
+            exclude=old_agent,
+            permission=permission_for_capability(capability),
+            db=self.db,
+            user_id=self.user_id,
+        )
         row.agent_name = helper
         row.status = "reassigned"
         row.payload = (row.payload or "") + f"; reassigned_from={old_agent}"
@@ -439,7 +490,9 @@ class TaskEngine:
                 f"{helper} after failure: {first_error}"
             ),
         )
-        second_error = self._run_once(row, persona=persona, is_owner=is_owner)
+        second_error = self._permission_failure(row)
+        if second_error is None:
+            second_error = self._run_once(row, persona=persona, is_owner=is_owner)
         if second_error is None:
             return
         # Both attempts failed: say so plainly, naming both agents and
@@ -459,6 +512,29 @@ class TaskEngine:
                 f"Subtask {row.id} failed under both {old_agent} and "
                 f"{helper}."
             ),
+        )
+
+    def _permission_failure(self, row: AgentTask) -> str | None:
+        """Phase 13 (plan §12): the permission check for one subtask
+        attempt. Returns None when the agent may run it, or the honest
+        refusal text when its permission is revoked (audited). A
+        permission refusal is a failure like any other — the engine
+        reassigns it to a permitted agent, and never fabricates a
+        result for it."""
+        capability = (
+            _capability_from_payload(row.payload)
+            or get_agent(row.agent_name).specialty_capability
+        )
+        permission = permission_for_capability(capability)
+        if has_permission(self.db, self.user_id, row.agent_name, permission):
+            return None
+        deny_audit(
+            self.db, self.user_id, row.agent_name, permission,
+            f"subtask {row.id} (capability={capability})",
+        )
+        return (
+            f"Agent {row.agent_name} lacks the {permission!r} permission "
+            f"for a {capability} subtask (revoked by the owner)."
         )
 
     def _run_once(

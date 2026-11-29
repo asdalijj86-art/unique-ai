@@ -60,6 +60,19 @@ class Settings:
             str(Path.home() / ".unique-ai" / "workspaces"),
         )
     )
+    # --- WebAuthn biometrics (Phase 13, plan §12) ---
+    # Relying-party id: the hostname the authenticator binds the key
+    # to. "localhost" is correct for the desktop app served on
+    # localhost:5000. Allowed origins for the ceremony (a ceremony from
+    # any other origin is refused — anti-phishing).
+    webauthn_rp_id: str = field(default_factory=lambda: os.environ.get("UNIQUE_AI_RP_ID", "localhost"))
+    webauthn_allowed_origins: str = field(
+        default_factory=lambda: os.environ.get(
+            "UNIQUE_AI_ALLOWED_ORIGINS",
+            "http://localhost:5000,http://127.0.0.1:5000,"
+            "http://localhost:8000,http://127.0.0.1:8000",
+        )
+    )
 
 
 def get_settings() -> Settings:

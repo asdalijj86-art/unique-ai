@@ -70,6 +70,8 @@ class User(Base, TimestampMixin):
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     sessions: Mapped[list["Session"]] = relationship("Session", back_populates="user", cascade="all, delete-orphan")
+    agent_permissions: Mapped[list["AgentPermission"]] = relationship("AgentPermission", back_populates="user", cascade="all, delete-orphan")
+    webauthn_credentials: Mapped[list["WebAuthnCredential"]] = relationship("WebAuthnCredential", back_populates="user", cascade="all, delete-orphan")
     memories: Mapped[list["Memory"]] = relationship("Memory", back_populates="user", cascade="all, delete-orphan")
     conversations: Mapped[list["Conversation"]] = relationship("Conversation", back_populates="user", cascade="all, delete-orphan")
     preferences: Mapped[list["Preference"]] = relationship("Preference", back_populates="user", cascade="all, delete-orphan")
@@ -271,3 +273,58 @@ class AuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     user: Mapped["User | None"] = relationship("User", back_populates="audit_logs")
+
+
+class AgentPermission(Base, TimestampMixin):
+    """One per-agent permission grant (Phase 13, plan §12).
+
+    ``permission`` is one of :data:`security.permissions.PERMISSIONS`
+    (``browse``, ``send_publish``, ``files``, ``integrations``,
+    ``voice``, ``tasks``). ``granted`` False means the owner revoked
+    that permission for that agent. A missing row means "granted"
+    (the default — every agent can do everything until the owner
+    says otherwise, plan §3). One row per (user, agent, permission).
+    """
+
+    __tablename__ = "agent_permissions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_name: Mapped[str] = mapped_column(String(16), nullable=False)
+    permission: Mapped[str] = mapped_column(String(32), nullable=False)
+    granted: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    user: Mapped["User"] = relationship("User", back_populates="agent_permissions")
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "agent_name", "permission", name="uq_agent_permissions_user_agent_perm"),
+        Index("ix_agent_permissions_user_agent", "user_id", "agent_name"),
+    )
+
+
+class WebAuthnCredential(Base):
+    """One enrolled WebAuthn (platform authenticator / passkey)
+    credential for the owner (Phase 13, plan §12 — optional biometric
+    second factor).
+
+    Only the credential id, the public key (raw uncompressed EC point,
+    base64url) and the signature counter are stored. No biometric data
+    ever reaches this server: the authenticator keeps the biometric
+    itself and only proves possession of the private key. A leaked
+    database row cannot be used to authenticate — the private key
+    never leaves the authenticator.
+    """
+
+    __tablename__ = "webauthn_credentials"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    # base64url credential id, as returned by the authenticator.
+    credential_id: Mapped[str] = mapped_column(String(512), unique=True, nullable=False, index=True)
+    # base64url of the raw uncompressed P-256 public key point (0x04||x||y).
+    public_key: Mapped[str] = mapped_column(Text, nullable=False)
+    sign_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+    user: Mapped["User"] = relationship("User", back_populates="webauthn_credentials")

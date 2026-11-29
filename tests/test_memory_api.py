@@ -80,12 +80,17 @@ def test_create_search_edit_delete_memory_round_trip(client):
     new_search = client.get("/api/memory/search", params={"q": "Faiz"}, headers=headers)
     assert [m["id"] for m in new_search.json()["memories"]] == [memory_id]
 
-    deleted = client.delete(f"/api/memory/{memory_id}", headers=headers)
+    # Phase 13: deleting a memory needs an explicit confirmation.
+    deleted = client.delete(
+        f"/api/memory/{memory_id}", params={"confirm": "true"}, headers=headers
+    )
     assert deleted.status_code == 200
     assert deleted.json()["deleted"] == memory_id
     gone = client.get("/api/memory/search", params={"q": "Faiz"}, headers=headers)
     assert gone.json()["memories"] == []
-    assert client.delete(f"/api/memory/{memory_id}", headers=headers).status_code == 404
+    assert client.delete(
+        f"/api/memory/{memory_id}", params={"confirm": "true"}, headers=headers
+    ).status_code == 404
 
 
 def test_create_memory_bad_input_is_400(client):
@@ -207,7 +212,9 @@ def test_export_import_round_trip_via_api(client):
     assert backup.json()["format"] == "unique-ai-memory-backup"
     assert backup.json()["encrypted"] is True  # conftest sets a Fernet key
 
-    assert client.delete(f"/api/memory/{memory_id}", headers=headers).status_code == 200
+    assert client.delete(
+        f"/api/memory/{memory_id}", params={"confirm": "true"}, headers=headers
+    ).status_code == 200
     assert client.get("/api/memory/search", params={"q": "Iqbal"}, headers=headers).json()["memories"] == []
 
     imported = client.post(

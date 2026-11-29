@@ -31,11 +31,16 @@
 </div>
 
 <div id="appView" hidden>
+  <div id="lockBanner" class="lock-banner" role="alert" hidden>
+    <span><strong>Master Lock is ON</strong> — all agent sessions are stopped and changes are locked. <span id="lockBannerDetail"></span></span>
+    <button id="lockBannerUnlockBtn" class="btn btn-small btn-primary" type="button">Unlock</button>
+  </div>
   <header class="topbar">
     <div class="brand"><span class="logo-orb"></span><span class="brand-name">UNIQUE AI</span></div>
     <span id="statusPill" class="status-pill status-unknown" title="Backend health (/health)">Checking&hellip;</span>
     <div class="topbar-spacer"></div>
     <button id="notificationsBtn" class="topbar-btn" type="button" title="Notifications — recent security activity">Notifications <span id="notifBadge" class="badge" hidden>0</span></button>
+    <button id="securityBtn" class="topbar-btn" type="button" title="Security — Master Lock, audit trail, backup, agent permissions, biometrics">Security</button>
     <button id="integrationsBtn" class="topbar-btn" type="button" title="Integrations — WhatsApp, Facebook, Instagram, TikTok, YouTube, Gmail, Drive, Calendar">Integrations</button>
     <button id="voiceSettingsBtn" class="topbar-btn" type="button" title="Voice settings — real voice configuration per persona">Voice settings</button>
     <button id="settingsBtn" class="topbar-btn" type="button" title="Main settings">Settings</button>

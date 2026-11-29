@@ -472,6 +472,31 @@ class MemoryService:
             ],
         }
 
+    def delete_conversation(self, conversation_id: int) -> None:
+        """Delete one conversation and all of its messages. Audited —
+        a conversation deletion is a destructive action (Phase 13)."""
+        conversation = (
+            self.db.query(Conversation)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.user_id == self.user_id,
+            )
+            .first()
+        )
+        if conversation is None:
+            raise MemoryNotFound(f"Conversation {conversation_id} not found.")
+        self.db.query(ConversationMessage).filter(
+            ConversationMessage.conversation_id == conversation_id
+        ).delete(synchronize_session=False)
+        self.db.delete(conversation)
+        self.db.commit()
+        write_audit_log(
+            self.db,
+            "memory.conversation_delete",
+            user_id=self.user_id,
+            detail=f"Conversation {conversation_id} deleted ({conversation.title!r}).",
+        )
+
     # -- searchable memory -------------------------------------------------
 
     def search(

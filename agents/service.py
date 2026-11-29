@@ -65,6 +65,13 @@ from agents.roster import (
 from database.models import AgentTask
 from memory.service import MemoryService
 from security.audit import write_audit_log
+from security.lock import AppLockedError, require_unlocked
+from security.permissions import (
+    AUDIT_PERMISSION_DENIED,
+    deny_audit,
+    has_permission,
+    permission_for_capability,
+)
 
 # Statuses that count as "this agent still owes work".
 OPEN_STATUSES = frozenset({"pending", "running", "reassigned"})
@@ -90,6 +97,35 @@ class AgentNotFound(AgentError):
 
 class AgentValidationError(AgentError):
     """The caller's input is invalid (empty title, bad capability…)."""
+
+
+class AgentPermissionDenied(AgentError):
+    """The agent lacks the permission for this task (Phase 13, plan §12).
+    Maps to HTTP 403 at the API layer, with an audit row."""
+
+
+class AgentLocked(AgentError):
+    """A task was attempted while the Master Lock is on (Phase 13).
+    Maps to HTTP 423 at the API layer."""
+
+
+def _check_agent_allowed(db: SASession, user_id: int, agent_name: str, capability: str) -> None:
+    """Phase 13 enforcement, shared by create_task / run_web_search:
+    the Master Lock refuses everything, and a revoked permission
+    refuses the task (403 + audit). Raises AgentLocked /
+    AgentPermissionDenied."""
+    try:
+        require_unlocked(db, user_id)
+    except AppLockedError as exc:
+        raise AgentLocked(str(exc)) from exc
+    permission = permission_for_capability(capability)
+    if not has_permission(db, user_id, agent_name, permission):
+        deny_audit(db, user_id, agent_name, permission, f"task (capability={capability})")
+        raise AgentPermissionDenied(
+            f"Agent {agent_name} does not have the {permission!r} permission "
+            f"for a {capability} task. The owner can grant it in the "
+            "Security panel."
+        )
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -314,6 +350,10 @@ class AgentService:
                 capability = normalize_capability(capability)
             except UnknownCapabilityError as exc:
                 raise AgentValidationError(str(exc)) from exc
+        # Phase 13 (plan §12): the Master Lock refuses new tasks, and a
+        # revoked permission refuses the task (403 + audit) — before any
+        # row is written or any brain call is made.
+        _check_agent_allowed(self.db, self.user_id, agent, capability)
         detail = (detail or "").strip()
         payload = f"capability={capability}"
         if detail:
@@ -412,6 +452,9 @@ class AgentService:
             raise AgentValidationError(
                 "No browser workspace is configured for live web search."
             )
+        # Phase 13 (plan §12): a web search needs the agent's "browse"
+        # permission, and the Master Lock refuses it outright.
+        _check_agent_allowed(self.db, self.user_id, agent, "web_search")
         row = AgentTask(
             user_id=self.user_id,
             agent_name=agent,

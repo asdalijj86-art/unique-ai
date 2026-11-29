@@ -88,6 +88,29 @@ Phase 12 (social media + other integrations, plan §11) adds:
 All integration endpoints are owner-only. No direct send/publish
 endpoint exists anywhere — a mutating action without a confirmed
 draft is refused by design.
+
+Phase 13 (security + Master Lock, plan §12) adds:
+- GET/POST /api/security/agents/{agent}/permissions — per-agent
+  permission matrix (owner-only); GET /api/security/agents — all seven
+- GET  /api/security/audit — paginated, filterable audit trail
+- GET  /api/security/backup — full-app encrypted backup (memory +
+  permissions + voice settings + integration metadata, never secret
+  values); POST /api/security/restore — needs confirm=true + the
+  backup's own id, merge/replace stated explicitly
+- POST /api/security/emergency-stop — closes all workspaces, halts
+  the task engine, locks the app (mutating APIs then refuse 423);
+  POST /api/security/unlock — owner-only release
+- GET  /api/security/status — the Master Lock state
+- GET/POST /api/security/biometrics/* — optional WebAuthn platform
+  authenticator enrolment + verification as a second factor
+- POST /api/workspaces/close-all — closes all seven workspaces,
+  needs confirm=true
+- DELETE /api/memory/conversations/{id} — needs ?confirm=true
+Every destructive endpoint needs an explicit confirmation, and every
+sensitive action writes an audit row. An agent context (requests
+carrying an ``X-Agent-Name`` header) can never touch any
+``/api/security/*`` endpoint — agents must never change their own
+permissions or disable the owner's security controls.
 """
 
 from __future__ import annotations
@@ -116,7 +139,9 @@ from core_brain.providers import describe_providers, provider_chain
 from agents.roster import get_agent as get_agent_definition
 from agents.roster import is_valid_agent
 from agents.service import (
+    AgentLocked,
     AgentNotFound,
+    AgentPermissionDenied,
     AgentService,
     AgentValidationError,
     task_to_dict,
@@ -131,10 +156,12 @@ from database.models import (
     Project,
     Session as UserSession,
     User,
+    WebAuthnCredential,
 )
 from database.session import get_db, init_db
 from task_engine.engine import (
     DistributedTaskNotFound,
+    EngineLockedError,
     EngineValidationError,
     TaskEngine,
     distributed_task_to_dict,
@@ -152,6 +179,36 @@ from personalities import get_persona, is_valid_persona, list_personas
 from personalities.service import get_active_persona, set_active_persona
 from security.audit import write_audit_log
 from security.auth import AuthError, get_user_from_token, login, logout, register_user
+from security.backup import (
+    BackupValidationError,
+    build_full_backup,
+    restore_full_backup,
+)
+from security.lock import AppLockedError, is_locked, lock_app, lock_state, unlock_app
+from security.permissions import (
+    PERMISSION_DESCRIPTIONS,
+    PERMISSION_LABELS,
+    PERMISSIONS,
+    PermissionValidationError,
+    deny_audit,
+    get_agent_permissions,
+    get_permissions,
+    has_permission,
+    permission_for_capability,
+    set_agent_permissions,
+)
+from security.webauthn import (
+    AUDIT_BIOMETRIC_ENROLLED,
+    AUDIT_BIOMETRIC_REMOVED,
+    AUDIT_BIOMETRIC_VERIFIED,
+    ChallengeStore,
+    WebAuthnError,
+    authentication_options,
+    b64url_decode,
+    registration_options,
+    verify_assertion,
+    verify_registration,
+)
 from browser.manager import (
     WorkspaceError,
     WorkspaceManager,
@@ -581,6 +638,7 @@ class SystemStatusResponse(BaseModel):
     secrets_encrypted: bool
     workspaces: list[dict]
     features: dict[str, SystemFeatureResponse]
+    locked: bool = False
 
 
 class ActivityEntryResponse(BaseModel):
@@ -603,6 +661,39 @@ class IntegrationConfirmRequest(BaseModel):
 class IntegrationReadRequest(BaseModel):
     action: str = Field(default="")
     params: dict = Field(default_factory=dict)
+
+
+class ConfirmActionRequest(BaseModel):
+    """Explicit confirmation for a destructive / sensitive action
+    (Phase 13, plan §12). ``confirm`` must be literally true — an
+    absent or false value refuses the action."""
+
+    confirm: bool = False
+
+
+class AgentPermissionsRequest(BaseModel):
+    permissions: dict = Field(default_factory=dict)
+    confirm: bool = False
+
+
+class SecurityRestoreRequest(BaseModel):
+    backup: dict | None = None
+    mode: str = Field(default="merge", max_length=16)
+    confirm: bool = False
+    backup_id: str = Field(default="", max_length=64)
+
+
+class BiometricRegisterBeginRequest(BaseModel):
+    name: str = Field(default="", max_length=128)
+
+
+class BiometricRegisterCompleteRequest(BaseModel):
+    credential: dict = Field(default_factory=dict)
+    name: str = Field(default="", max_length=128)
+
+
+class BiometricAuthenticateCompleteRequest(BaseModel):
+    assertion: dict = Field(default_factory=dict)
 
 
 # Phase 9 (plan §6): process start time for the dashboard's uptime readout.
@@ -684,6 +775,115 @@ def _current_owner(user: User = Depends(_current_user)) -> User:
             detail="Only the owner may perform this action.",
         )
     return user
+
+
+# --- Phase 13 (plan §12): Master Lock + agent-context enforcement -----
+# A request carrying an ``X-Agent-Name`` header is an AGENT acting, not
+# the owner directly. Agent contexts are refused outright on every
+# security endpoint and on settings/persona/account surfaces, and on
+# the action surfaces they must hold the permission for that action.
+# The owner acting directly (no header) is never permission-checked —
+# the owner owns the app.
+
+def _mutating_owner(
+    user: User = Depends(_current_owner),
+    db: SASession = Depends(get_db),
+) -> User:
+    """Owner-only dependency for MUTATING endpoints: while the Master
+    Lock is on, every mutation refuses with HTTP 423. Reads, logout,
+    emergency-stop (re-assert) and unlock are exempt — they use
+    ``_current_owner`` directly."""
+    if is_locked(db, user.id):
+        raise HTTPException(
+            status_code=status.HTTP_423_LOCKED,
+            detail=(
+                "UNIQUE AI is locked (Master Lock). Unlock it from the "
+                "Security panel before making changes."
+            ),
+        )
+    return user
+
+
+def _agent_header(request: Request) -> str | None:
+    """The agent name from ``X-Agent-Name``, or None (owner acting
+    directly). An unknown agent name is a 400, not a silent pass."""
+    value = (request.headers.get("x-agent-name") or "").strip().upper()
+    if not value:
+        return None
+    if not is_valid_agent(value):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unknown agent {value!r} in X-Agent-Name.",
+        )
+    return value
+
+
+def _reject_agent_context(request: Request, db: SASession, user: User, what: str) -> None:
+    """Refuse an agent context on a surface agents may never touch
+    (security controls, settings, persona switching, account actions).
+    Audited as ``security.agent_refused``. Owner requests pass."""
+    agent = _agent_header(request)
+    if agent is None:
+        return
+    write_audit_log(
+        db,
+        "security.agent_refused",
+        user_id=user.id,
+        detail=f"Agent {agent} attempted to {what} — agents may never do that.",
+    )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=f"Agents may never {what}. Only the owner can do that.",
+    )
+
+
+def _agent_permission(
+    request: Request, db: SASession, user: User, permission: str, action: str
+) -> str | None:
+    """On an action surface, an agent context must hold ``permission``
+    (403 + audit when revoked). Owner requests (no header) pass and
+    return None; an agent request returns its agent name."""
+    agent = _agent_header(request)
+    if agent is None:
+        return None
+    if not has_permission(db, user.id, agent, permission):
+        deny_audit(db, user.id, agent, permission, action)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"Agent {agent} does not have the {permission!r} permission "
+                f"for {action}. The owner can grant it in the Security panel."
+            ),
+        )
+    return agent
+
+
+def _workspace_browse_allowed(request: Request, db: SASession, user: User, agent: str) -> None:
+    """Workspace navigate/search act AS the workspace's agent, so the
+    TARGET agent's ``browse`` permission is enforced whoever asks —
+    owner or agent context. An agent context may also only drive its
+    OWN workspace, never another agent's. Refusals are 403 + audit."""
+    header_agent = _agent_header(request)
+    if header_agent is not None and header_agent != agent:
+        write_audit_log(
+            db,
+            "security.agent_refused",
+            user_id=user.id,
+            detail=f"Agent {header_agent} attempted to use {agent}'s workspace.",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Agent {header_agent} cannot use {agent}'s workspace.",
+        )
+    if not has_permission(db, user.id, agent, "browse"):
+        deny_audit(db, user.id, agent, "browse", f"navigate/search {agent}'s workspace")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"Agent {agent} does not have the 'browse' permission. "
+                "The owner can grant it in the Security panel."
+            ),
+        )
 
 
 def _iso(value) -> str | None:
@@ -914,6 +1114,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # the registry, the last-test record per integration, and the
     # in-memory pending drafts for the two-step confirmation flow.
     integration_service = IntegrationService()
+    # Phase 13 (plan §12): WebAuthn one-time challenges (5-minute
+    # expiry, consumed on first use — replayed challenges fail).
+    webauthn_challenges = ChallengeStore()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -1035,10 +1238,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def switch_persona_route(
         req: SwitchPersonaRequest,
         request: Request,
-        user: User = Depends(_current_user),
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
-        # Only the owner may switch the active persona.
+        # Only the owner may switch the active persona — never an agent
+        # context, never while the Master Lock is on.
+        _reject_agent_context(request, db, user, "switch the active persona")
         if not user.is_owner:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1089,9 +1294,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/memory", response_model=MemoryResponse, status_code=status.HTTP_201_CREATED)
     def create_memory_route(
         req: MemoryCreateRequest,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        # An agent context needs the "files" permission to write memory.
+        _agent_permission(request, db, user, "files", "create a memory")
         try:
             row = _memory_service(user, db).create_memory(
                 content=req.content,
@@ -1130,9 +1338,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def update_memory_route(
         memory_id: int,
         req: MemoryUpdateRequest,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        _agent_permission(request, db, user, "files", "edit a memory")
         try:
             row = _memory_service(user, db).update_memory(
                 memory_id,
@@ -1148,9 +1358,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.delete("/api/memory/{memory_id}")
     def delete_memory_route(
         memory_id: int,
-        user: User = Depends(_current_owner),
+        request: Request,
+        confirm: bool = False,
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        # Phase 13 (plan §12): deleting a memory is destructive — it
+        # needs an explicit confirmation (?confirm=true). Without it
+        # the call is refused and nothing is deleted.
+        _agent_permission(request, db, user, "files", "delete a memory")
+        if confirm is not True:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Deleting a memory requires explicit confirmation: pass ?confirm=true.",
+            )
         try:
             _memory_service(user, db).delete_memory(memory_id)
         except MemoryNotFound as exc:
@@ -1180,6 +1401,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _memory_error_to_http(exc) from exc
         return ConversationDetailResponse(**detail)
 
+    @app.delete("/api/memory/conversations/{conversation_id}")
+    def delete_conversation_route(
+        conversation_id: int,
+        request: Request,
+        confirm: bool = False,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        # Phase 13 (plan §12): deleting a conversation (and all of its
+        # messages) is destructive — explicit confirmation required.
+        _agent_permission(request, db, user, "files", "delete a conversation")
+        if confirm is not True:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Deleting a conversation requires explicit confirmation: pass ?confirm=true.",
+            )
+        try:
+            _memory_service(user, db).delete_conversation(conversation_id)
+        except MemoryNotFound as exc:
+            raise _memory_error_to_http(exc) from exc
+        return {"deleted": conversation_id}
+
     @app.get("/api/memory/preferences", response_model=list[PreferenceResponse])
     def list_preferences_route(
         user: User = Depends(_current_owner),
@@ -1194,13 +1437,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def set_preference_route(
         key: str,
         req: PreferenceSetRequest,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        # Settings changes are owner-only and audited (Phase 13).
+        _reject_agent_context(request, db, user, "change settings")
         try:
             row = _memory_service(user, db).set_preference(key, req.value)
         except MemoryValidationError as exc:
             raise _memory_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "settings.preference_changed",
+            user_id=user.id,
+            detail=f"Preference {key!r} changed.",
+            ip_address=_client_ip(request),
+        )
         return PreferenceResponse(key=row.key, value=row.value)
 
     @app.get("/api/memory/projects/{project_id}/notes", response_model=list[MemoryResponse])
@@ -1219,9 +1472,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def add_project_note_route(
         project_id: int,
         req: ProjectNoteCreateRequest,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        _agent_permission(request, db, user, "files", "add a project note")
         try:
             row = _memory_service(user, db).add_project_note(
                 project_id,
@@ -1277,17 +1532,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/memory/backup")
     def backup_memory_route(
+        request: Request,
         user: User = Depends(_current_owner),
         db: SASession = Depends(get_db),
     ):
-        return make_backup(db, user.id)
+        # Phase 13: a backup creation is a sensitive action — audited.
+        # (Reading a backup is allowed while locked: the owner may need
+        # it precisely when the app is stopped.)
+        _reject_agent_context(request, db, user, "download a memory backup")
+        envelope = make_backup(db, user.id)
+        write_audit_log(
+            db,
+            "memory.backup",
+            user_id=user.id,
+            detail=(
+                "Memory backup created "
+                f"(encrypted={envelope.get('encrypted')})."
+            ),
+            ip_address=_client_ip(request),
+        )
+        return envelope
 
     @app.post("/api/memory/import", response_model=ImportResponse)
     def import_memory_route(
         req: ImportRequest,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        _reject_agent_context(request, db, user, "import memory")
         payload = req.backup if req.backup is not None else req.data
         if payload is None:
             raise HTTPException(
@@ -1320,9 +1593,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def reassign_task_route(
         task_id: int,
         req: ReassignRequest,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        _reject_agent_context(request, db, user, "reassign an agent task")
         service = _agents_service(user, db, settings)
         try:
             row = service.reassign(task_id, req.to_agent)
@@ -1372,7 +1647,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def create_agent_task_route(
         name: str,
         req: AgentTaskCreateRequest,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
         _agent_or_404(name)
@@ -1381,6 +1657,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="persona must be 'unique' or 'unica'.",
             )
+        # Phase 13: an agent context needs the permission for the task's
+        # capability (and the service enforces the same for the owner
+        # path, plus the Master Lock).
+        capability = (
+            (req.capability or "").strip().lower()
+            or get_agent_definition(name).specialty_capability
+        )
+        try:
+            permission = permission_for_capability(capability)
+        except PermissionValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        _agent_permission(
+            request, db, user, permission, f"run a {capability} task as {name}"
+        )
         service = _agents_service(user, db, settings)
         try:
             row = service.create_task(
@@ -1391,6 +1683,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 persona=(req.persona or "unica").strip().lower(),
                 is_owner=True,
             )
+        except AgentPermissionDenied as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)
+            ) from exc
+        except AgentLocked as exc:
+            raise HTTPException(
+                status_code=status.HTTP_423_LOCKED, detail=str(exc)
+            ) from exc
         except AgentValidationError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         return AgentTaskRunResponse(**task_to_dict(row))
@@ -1412,7 +1712,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/tasks/distribute", response_model=DistributedTaskResponse)
     def distribute_task_route(
         req: DistributeRequest,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
         if req.persona is not None and not is_valid_persona(req.persona.strip().lower()):
@@ -1420,6 +1721,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="persona must be 'unique' or 'unica'.",
             )
+        # Phase 13: an agent context distributing work needs the
+        # "tasks" permission; the engine enforces per-subtask
+        # permissions itself (and the Master Lock).
+        _agent_permission(request, db, user, "tasks", "distribute a task")
         engine = TaskEngine(db, user.id, settings=settings)
         try:
             row = engine.distribute(
@@ -1427,6 +1732,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 persona=(req.persona or "unica").strip().lower(),
                 is_owner=True,
             )
+        except EngineLockedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_423_LOCKED, detail=str(exc)
+            ) from exc
         except EngineValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -1497,23 +1806,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def navigate_workspace_route(
         agent: str,
         req: WorkspaceNavigateRequest,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
     ):
         _agent_or_404(agent)
+        # Phase 13: browsing needs the agent's "browse" permission —
+        # navigating IS the agent browsing, whoever asked. Audited.
+        _workspace_browse_allowed(request, db, user, agent)
         try:
             state = workspace_manager.navigate(agent, req.url)
         except WorkspaceError as exc:
             raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "workspace.navigate",
+            user_id=user.id,
+            detail=f"Workspace {agent}: navigated to {req.url}.",
+            ip_address=_client_ip(request),
+        )
         return _workspace_response(state)
 
     @app.post("/api/workspaces/{agent}/search", response_model=WorkspaceSearchResponse)
     def search_workspace_route(
         agent: str,
         req: WorkspaceSearchRequest,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
         _agent_or_404(agent)
+        _workspace_browse_allowed(request, db, user, agent)
         if req.engine is not None and req.engine.strip().lower() not in (
             "duckduckgo",
             "bing",
@@ -1540,12 +1863,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     req.engine.strip().lower() if req.engine else None
                 ),
             )
+        except AgentPermissionDenied as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)
+            ) from exc
+        except AgentLocked as exc:
+            raise HTTPException(
+                status_code=status.HTTP_423_LOCKED, detail=str(exc)
+            ) from exc
         except WorkspaceError as exc:
             raise _workspace_error_to_http(exc) from exc
         except AgentValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
             ) from exc
+        write_audit_log(
+            db,
+            "workspace.search",
+            user_id=user.id,
+            detail=f"Workspace {agent}: searched for {req.query.strip()!r}.",
+            ip_address=_client_ip(request),
+        )
         state = workspace_manager.status(agent)
         return WorkspaceSearchResponse(
             agent=agent.upper(),
@@ -1577,14 +1915,59 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/workspaces/{agent}/close", response_model=WorkspaceResponse)
     def close_workspace_route(
         agent: str,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
     ):
         _agent_or_404(agent)
+        _agent_permission(request, db, user, "browse", f"close {agent}'s workspace")
         try:
             state = workspace_manager.close(agent)
         except WorkspaceError as exc:
             raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "workspace.close",
+            user_id=user.id,
+            detail=f"Workspace {agent} closed.",
+            ip_address=_client_ip(request),
+        )
         return _workspace_response(state)
+
+    @app.post("/api/workspaces/close-all")
+    def close_all_workspaces_route(
+        req: ConfirmActionRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        # Phase 13 (plan §12): closing ALL workspaces at once is a
+        # destructive action — it needs an explicit confirmation. (No
+        # route conflict with /{agent}/close: this path has three
+        # segments, that one has four.)
+        _reject_agent_context(request, db, user, "close all workspaces")
+        if req.confirm is not True:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Closing all workspaces requires explicit confirmation: pass confirm=true.",
+            )
+        open_before = [
+            state["agent"]
+            for state in workspace_manager.list_workspaces()
+            if state.get("status") != "closed"
+        ]
+        workspace_manager.close_all()
+        write_audit_log(
+            db,
+            "workspace.close_all",
+            user_id=user.id,
+            detail=(
+                "All workspaces closed"
+                + (f" ({len(open_before)} were open)." if open_before else " (none were open).")
+            ),
+            ip_address=_client_ip(request),
+        )
+        return {"closed": open_before, "count": len(open_before)}
 
     # --- Core Brain (Phase 3, plan §8) -----------------------------------
 
@@ -1597,9 +1980,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/brain/chat", response_model=BrainChatResponse)
     def brain_chat(
         req: BrainChatRequest,
-        user: User = Depends(_current_user),
+        request: Request,
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        # A chat turn starts work — it is refused while the Master Lock
+        # is on, and an agent context may never chat as the owner.
+        _reject_agent_context(request, db, user, "chat as the owner")
         # Resolve the answering persona: an explicit value selects that
         # persona (400 if unknown); when omitted, the user's ACTIVE persona
         # answers — UNICA by default, UNIQUE after a switch.
@@ -1662,9 +2049,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/voice/settings", response_model=VoiceSettingsResponse)
     def set_voice_settings_route(
         req: VoiceSettingsRequest,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        # Voice settings are settings: owner-only, audited (Phase 13).
+        _reject_agent_context(request, db, user, "change voice settings")
         persona = (req.persona or "").strip().lower()
         if not is_valid_persona(persona):
             raise HTTPException(
@@ -1688,14 +2078,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         memory_service = MemoryService(db, user.id)
         for key, value in updated.to_prefs().items():
             memory_service.set_preference(key, value)
+        write_audit_log(
+            db,
+            "voice.settings_changed",
+            user_id=user.id,
+            detail=(
+                f"Voice settings changed for {persona}: "
+                + ", ".join(f"{k}={v}" for k, v in updated.to_prefs().items())
+                + "."
+            ),
+            ip_address=_client_ip(request),
+        )
         return _voice_settings_response(persona, _voice_prefs(db, user.id))
 
     @app.post("/api/voice/synthesize")
     async def synthesize_voice_route(
         req: VoiceSynthesizeRequest,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        # Speaking needs the "voice" permission for an agent context.
+        _agent_permission(request, db, user, "voice", "synthesize speech")
         text = (req.text or "").strip()
         if not text:
             raise HTTPException(
@@ -1772,6 +2176,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return
         if not user.is_owner:
             await websocket.close(code=4403)
+            return
+        # Phase 13: a voice call is live work — refused while the
+        # Master Lock is on (close code 4423, "locked").
+        if is_locked(db, user.id):
+            await websocket.close(code=4423)
             return
         await websocket.accept()
 
@@ -1958,9 +2367,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def test_integration_route(
         name: str,
         request: Request,
-        user: User = Depends(_current_owner),
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        _reject_agent_context(request, db, user, "test an integration")
         try:
             result = integration_service.test(name)
         except Exception as exc:
@@ -1978,26 +2388,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def read_integration_route(
         name: str,
         req: IntegrationReadRequest,
-        user: User = Depends(_current_owner),
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
     ):
+        # Phase 13: a read is an external action — refused while
+        # locked, and an agent context needs the "integrations"
+        # permission. Audited.
+        _agent_permission(request, db, user, "integrations", f"read from {name}")
         if not (req.action or "").strip():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Provide an 'action' (a read-only workflow).",
             )
         try:
-            return integration_service.execute_read(name, req.action.strip(), req.params)
+            result = integration_service.execute_read(name, req.action.strip(), req.params)
         except Exception as exc:
             raise _integration_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "integration.read",
+            user_id=user.id,
+            detail=f"Integration {name}: read workflow {req.action.strip()} executed.",
+            ip_address=_client_ip(request),
+        )
+        return result
 
     @app.post("/api/integrations/{name}/draft")
     def draft_integration_route(
         name: str,
         req: IntegrationDraftRequest,
         request: Request,
-        user: User = Depends(_current_owner),
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        # Phase 13: drafting a send/publish needs the agent's
+        # "integrations" permission when an agent context acts.
+        _agent_permission(request, db, user, "integrations", f"draft for {name}")
         if not (req.action or "").strip():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -2033,9 +2460,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         name: str,
         req: IntegrationConfirmRequest,
         request: Request,
-        user: User = Depends(_current_owner),
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        # Phase 13: confirming (executing) a draft needs the agent's
+        # "integrations" permission when an agent context acts.
+        _agent_permission(request, db, user, "integrations", f"confirm for {name}")
         if not (req.draft_id or "").strip():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -2066,6 +2496,504 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception as exc:
             raise _integration_error_to_http(exc) from exc
         return integration_service.list_drafts(user.id)
+
+    # --- Security + Master Lock (Phase 13, plan §12) ------------------
+    # Owner-only, every one of them. An agent context (X-Agent-Name
+    # header) is refused on ALL of these with 403 + an audit row —
+    # agents must never change their own permissions or disable the
+    # owner's security controls. There is no API path by which an
+    # agent context can reach a permission change, a lock/unlock, a
+    # backup restore, or the audit trail.
+    #
+    # While the Master Lock is on, the only security mutations allowed
+    # are emergency-stop (re-assert) and unlock; permission changes,
+    # restores and biometric enrolment refuse with 423.
+
+    def _security_agent_guard(request: Request, db: SASession, user: User) -> None:
+        _reject_agent_context(request, db, user, "use the Security controls")
+
+    def _allowed_origins() -> list[str]:
+        return [
+            origin.strip()
+            for origin in settings.webauthn_allowed_origins.split(",")
+            if origin.strip()
+        ]
+
+    @app.get("/api/security/status")
+    def security_status_route(
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _security_agent_guard(request, db, user)
+        state = lock_state(db, user.id)
+        return {
+            **state,
+            "emergency_stop_available": True,
+            "agents": 7,
+        }
+
+    @app.post("/api/security/emergency-stop")
+    def emergency_stop_route(
+        req: ConfirmActionRequest,
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        # The one action that must work even while locked (re-assert).
+        _security_agent_guard(request, db, user)
+        if req.confirm is not True:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Emergency stop requires explicit confirmation: pass confirm=true.",
+            )
+        open_before = [
+            state["agent"]
+            for state in workspace_manager.list_workspaces()
+            if state.get("status") != "closed"
+        ]
+        # Stop every agent session first, then engage the lock — the
+        # lock is what stops new work from starting afterwards.
+        workspace_manager.close_all()
+        state = lock_app(db, user.id, locked_by=user.username, ip_address=_client_ip(request))
+        return {
+            "locked": True,
+            "locked_at": state["locked_at"],
+            "locked_by": state["locked_by"],
+            "workspaces_closed": open_before,
+            "workspaces_closed_count": len(open_before),
+            "message": (
+                "Master Lock engaged: all agent sessions stopped, all "
+                "workspaces closed, mutating APIs locked."
+            ),
+        }
+
+    @app.post("/api/security/unlock")
+    def unlock_route(
+        req: ConfirmActionRequest,
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _security_agent_guard(request, db, user)
+        if req.confirm is not True:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unlock requires explicit confirmation: pass confirm=true.",
+            )
+        if not is_locked(db, user.id):
+            return {**lock_state(db, user.id), "message": "The app was not locked."}
+        state = unlock_app(db, user.id, unlocked_by=user.username, ip_address=_client_ip(request))
+        return {**state, "message": "Master Lock released: service restored."}
+
+    @app.get("/api/security/audit")
+    def security_audit_route(
+        request: Request,
+        event: str | None = None,
+        user_id: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _security_agent_guard(request, db, user)
+        limit = max(1, min(limit, 200))
+        offset = max(0, offset)
+        query = db.query(AuditLog)
+        if event:
+            query = query.filter(AuditLog.event == event.strip())
+        if user_id is not None:
+            query = query.filter(AuditLog.user_id == user_id)
+        total = query.count()
+        rows = (
+            query.order_by(AuditLog.id.desc())
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
+        return {
+            "events": [
+                {
+                    "id": row.id,
+                    "event": row.event,
+                    "detail": row.detail or "",
+                    "user_id": row.user_id,
+                    "ip_address": row.ip_address,
+                    "created_at": _iso(row.created_at),
+                }
+                for row in rows
+            ],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @app.get("/api/security/agents")
+    def security_agents_route(
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _security_agent_guard(request, db, user)
+        permissions = get_permissions(db, user.id)
+        return {
+            "agents": [
+                {"name": agent, "permissions": permissions[agent]}
+                for agent in permissions
+            ],
+            "definitions": {
+                perm: {"label": PERMISSION_LABELS[perm], "description": PERMISSION_DESCRIPTIONS[perm]}
+                for perm in PERMISSIONS
+            },
+        }
+
+    @app.get("/api/security/agents/{agent}/permissions")
+    def security_agent_permissions_route(
+        agent: str,
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _security_agent_guard(request, db, user)
+        try:
+            permissions = get_agent_permissions(db, user.id, agent)
+        except PermissionValidationError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return {
+            "agent": agent.strip().upper(),
+            "permissions": permissions,
+            "definitions": {
+                perm: {"label": PERMISSION_LABELS[perm], "description": PERMISSION_DESCRIPTIONS[perm]}
+                for perm in PERMISSIONS
+            },
+        }
+
+    @app.post("/api/security/agents/{agent}/permissions")
+    def security_set_agent_permissions_route(
+        agent: str,
+        req: AgentPermissionsRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _security_agent_guard(request, db, user)
+        if req.confirm is not True:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Changing agent permissions requires explicit confirmation: pass confirm=true.",
+            )
+        try:
+            permissions = set_agent_permissions(
+                db, user.id, agent, req.permissions, ip_address=_client_ip(request)
+            )
+        except PermissionValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return {"agent": agent.strip().upper(), "permissions": permissions}
+
+    @app.get("/api/security/backup")
+    def security_backup_route(
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        # Reading a backup is allowed while locked — the owner may need
+        # it precisely when the app is stopped.
+        _security_agent_guard(request, db, user)
+        return build_full_backup(
+            db, user.id, integrations=integration_service.list_integrations()
+        )
+
+    @app.post("/api/security/restore")
+    def security_restore_route(
+        req: SecurityRestoreRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        # A restore is a destructive mutation: refused while locked
+        # (unlock first), and it needs confirm=true + the backup's id.
+        _security_agent_guard(request, db, user)
+        if req.backup is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Restore body must include 'backup' (a full-backup envelope).",
+            )
+        try:
+            return restore_full_backup(
+                db,
+                user.id,
+                req.backup,
+                mode=req.mode,
+                confirm=req.confirm,
+                backup_id=req.backup_id,
+            )
+        except BackupValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+
+    @app.get("/api/security/biometrics")
+    def biometrics_status_route(
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _security_agent_guard(request, db, user)
+        rows = (
+            db.query(WebAuthnCredential)
+            .filter(WebAuthnCredential.user_id == user.id)
+            .order_by(WebAuthnCredential.id)
+            .all()
+        )
+        return {
+            "rp_id": settings.webauthn_rp_id,
+            "enrolled": [
+                {
+                    "credential_id": row.credential_id,
+                    "name": row.name,
+                    "sign_count": row.sign_count,
+                    "created_at": _iso(row.created_at),
+                }
+                for row in rows
+            ],
+            "enrolled_count": len(rows),
+            # Whether a platform authenticator EXISTS can only be
+            # probed in the browser — the dashboard asks
+            # PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+            # and shows the real answer. This server never guesses.
+            "platform_authenticator": "not-checked",
+            "note": (
+                "Biometrics are an optional second factor after the "
+                "password login. No biometric data ever reaches this "
+                "server; the authenticator keeps it and only proves "
+                "possession of the enrolled key."
+            ),
+        }
+
+    @app.post("/api/security/biometrics/register/begin")
+    def biometrics_register_begin_route(
+        req: BiometricRegisterBeginRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _security_agent_guard(request, db, user)
+        existing = [
+            row.credential_id
+            for row in db.query(WebAuthnCredential)
+            .filter(WebAuthnCredential.user_id == user.id)
+            .all()
+        ]
+        challenge = webauthn_challenges.issue(user.id, "register")
+        return registration_options(
+            user.id,
+            user.username,
+            user.display_name,
+            settings.webauthn_rp_id,
+            challenge,
+            existing,
+        )
+
+    @app.post("/api/security/biometrics/register/complete")
+    def biometrics_register_complete_route(
+        req: BiometricRegisterCompleteRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _security_agent_guard(request, db, user)
+        if not isinstance(req.credential, dict) or not req.credential:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide the 'credential' object from navigator.credentials.create().",
+            )
+        try:
+            response = req.credential.get("response") or {}
+            client_data_raw = b64url_decode(response.get("clientDataJSON", ""))
+            import json as _json
+
+            client_data = _json.loads(client_data_raw.decode("utf-8"))
+            challenge = client_data.get("challenge", "")
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Credential response is not valid WebAuthn data.",
+            ) from exc
+        if not webauthn_challenges.consume(user.id, "register", challenge):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Challenge is unknown or expired — start registration again.",
+            )
+        try:
+            verified = verify_registration(
+                req.credential,
+                rp_id=settings.webauthn_rp_id,
+                allowed_origins=_allowed_origins(),
+                expected_challenge=challenge,
+            )
+        except WebAuthnError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        existing = (
+            db.query(WebAuthnCredential)
+            .filter(WebAuthnCredential.credential_id == verified["credential_id"])
+            .first()
+        )
+        if existing is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This authenticator is already enrolled.",
+            )
+        row = WebAuthnCredential(
+            user_id=user.id,
+            credential_id=verified["credential_id"],
+            public_key=verified["public_key"],
+            sign_count=verified["sign_count"],
+            name=(req.name or verified["name"]).strip()[:128] or verified["name"],
+        )
+        db.add(row)
+        db.commit()
+        write_audit_log(
+            db,
+            AUDIT_BIOMETRIC_ENROLLED,
+            user_id=user.id,
+            detail=f"Biometric credential enrolled ({row.name}).",
+            ip_address=_client_ip(request),
+        )
+        return {"enrolled": True, "credential_id": row.credential_id, "name": row.name}
+
+    @app.post("/api/security/biometrics/authenticate/begin")
+    def biometrics_authenticate_begin_route(
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _security_agent_guard(request, db, user)
+        rows = (
+            db.query(WebAuthnCredential)
+            .filter(WebAuthnCredential.user_id == user.id)
+            .all()
+        )
+        if not rows:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No biometric credential is enrolled yet.",
+            )
+        challenge = webauthn_challenges.issue(user.id, "authenticate")
+        return authentication_options(
+            challenge,
+            [row.credential_id for row in rows],
+            settings.webauthn_rp_id,
+        )
+
+    @app.post("/api/security/biometrics/authenticate/complete")
+    def biometrics_authenticate_complete_route(
+        req: BiometricAuthenticateCompleteRequest,
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _security_agent_guard(request, db, user)
+        if not isinstance(req.assertion, dict) or not req.assertion:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide the 'assertion' object from navigator.credentials.get().",
+            )
+        try:
+            response = req.assertion.get("response") or {}
+            client_data_raw = b64url_decode(response.get("clientDataJSON", ""))
+            import json as _json
+
+            client_data = _json.loads(client_data_raw.decode("utf-8"))
+            challenge = client_data.get("challenge", "")
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Assertion response is not valid WebAuthn data.",
+            ) from exc
+        if not webauthn_challenges.consume(user.id, "authenticate", challenge):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Challenge is unknown or expired — start authentication again.",
+            )
+        credential_id = (req.assertion.get("id") or "").strip()
+        row = (
+            db.query(WebAuthnCredential)
+            .filter(
+                WebAuthnCredential.user_id == user.id,
+                WebAuthnCredential.credential_id == credential_id,
+            )
+            .first()
+        )
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unknown credential — it is not enrolled for this owner.",
+            )
+        try:
+            new_count = verify_assertion(
+                req.assertion,
+                rp_id=settings.webauthn_rp_id,
+                allowed_origins=_allowed_origins(),
+                expected_challenge=challenge,
+                credential_row=row,
+            )
+        except WebAuthnError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        row.sign_count = new_count
+        db.commit()
+        write_audit_log(
+            db,
+            AUDIT_BIOMETRIC_VERIFIED,
+            user_id=user.id,
+            detail=f"Biometric second factor verified ({row.name}).",
+            ip_address=_client_ip(request),
+        )
+        return {"verified": True, "credential_id": row.credential_id, "name": row.name}
+
+    @app.delete("/api/security/biometrics/{credential_id}")
+    def biometrics_delete_route(
+        credential_id: str,
+        request: Request,
+        confirm: bool = False,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _security_agent_guard(request, db, user)
+        if confirm is not True:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Removing a biometric credential requires explicit confirmation: pass ?confirm=true.",
+            )
+        row = (
+            db.query(WebAuthnCredential)
+            .filter(
+                WebAuthnCredential.user_id == user.id,
+                WebAuthnCredential.credential_id == credential_id,
+            )
+            .first()
+        )
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Unknown credential.",
+            )
+        name = row.name
+        db.delete(row)
+        db.commit()
+        write_audit_log(
+            db,
+            AUDIT_BIOMETRIC_REMOVED,
+            user_id=user.id,
+            detail=f"Biometric credential removed ({name}).",
+            ip_address=_client_ip(request),
+        )
+        return {"deleted": credential_id, "name": name}
 
     # --- System status + activity (Phase 9, plan §6 right panel / top bar)
     # Real readings only: stdlib resource data, live DB counts, live
@@ -2123,7 +3051,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     phase=12,
                     note="Eight official-API integrations (WhatsApp, Facebook, Instagram, TikTok, YouTube, Gmail, Drive, Calendar): honest needs-credentials / connected statuses, read workflows, and draft → confirm for every send/publish/delete. No credentials configured — all eight report needs-credentials until the owner adds them.",
                 ),
+                "security_master_lock": SystemFeatureResponse(
+                    available=True,
+                    phase=13,
+                    note="Security + Master Lock: per-agent permissions, full audit trail, encrypted full-app backup/restore, global emergency stop, optional WebAuthn biometric second factor. Agents can never change their own permissions or disable security controls.",
+                ),
             },
+            locked=is_locked(db, user.id),
         )
 
     @app.get("/api/system/activity", response_model=list[ActivityEntryResponse])

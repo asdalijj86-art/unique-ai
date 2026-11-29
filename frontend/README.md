@@ -69,6 +69,19 @@ for the full justification.
   delete. With no credentials configured all eight honestly report
   “needs-credentials”. See `documentation/integrations.md`.
 
+- The TOP BAR has a real Security panel (Phase 13): a “Security”
+  button opens a drawer with the Master Lock button + state, the
+  recent audit trail, full backup download / restore controls
+  (merge/replace + confirmation), the 7-agent permissions matrix
+  (6 permissions each), and the biometric status line — which reports
+  what this browser can actually do
+  (`PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()`).
+  While the Master Lock is on, a red banner spans the top of the
+  dashboard with an Unlock button. See `documentation/security.md`.
+  Live biometric verification on a real device is UNTESTED in this VM
+  (no authenticator hardware); the ceremony code is unit-tested with
+  real P-256 keys.
+
 ## Run it
 
 ```bash
