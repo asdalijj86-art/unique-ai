@@ -134,6 +134,23 @@ class MemoryValidationError(MemoryError):
     """The caller's input is invalid (bad kind, persona, empty content…)."""
 
 
+def _commit(db: SASession) -> None:
+    """Commit, translating a wrapped memory key/encryption error back
+    to the clean error (SQLAlchemy wraps bind-param failures in
+    StatementError — see ``unwrap_memory_error``). The session is
+    rolled back first so the caller can keep using it."""
+    from security.memory_encryption import unwrap_memory_error
+
+    try:
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        cause = unwrap_memory_error(exc)
+        if cause is not None:
+            raise cause from exc
+        raise
+
+
 def _tokens(text: str) -> list[str]:
     """Lower-cased word tokens (Unicode-aware, so Urdu words work too),
     minus stopwords."""
@@ -263,7 +280,7 @@ class MemoryService:
             project_id=project_id,
         )
         self.db.add(row)
-        self.db.commit()
+        _commit(self.db)
         self.db.refresh(row)
         write_audit_log(
             self.db,
@@ -325,7 +342,7 @@ class MemoryService:
             row.kind = _validate_kind(kind, long_term_only=True)
         if persona is not None:
             row.persona = _validate_persona(persona)
-        self.db.commit()
+        _commit(self.db)
         self.db.refresh(row)
         write_audit_log(
             self.db,
@@ -1110,7 +1127,7 @@ def import_memory(
         )
         counts["agent_tasks"]["imported"] += 1
 
-    db.commit()
+    _commit(db)
     write_audit_log(
         db,
         AUDIT_MEMORY_IMPORT,

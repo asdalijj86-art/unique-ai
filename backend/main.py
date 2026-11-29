@@ -1158,6 +1158,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from security.memory_encryption import (
         MemoryKeyMissingError as _MemoryKeyMissingError,
     )
+    from security.memory_encryption import unwrap_memory_error as _unwrap_memory_error
 
     @app.exception_handler(_MemoryKeyMissingError)
     @app.exception_handler(_MemoryEncryptionError)
@@ -1166,6 +1167,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"detail": str(exc)},
         )
+
+    # SQLAlchemy wraps bind-param failures (e.g. a missing memory key
+    # on a direct ORM write) in StatementError — unwrap to the same
+    # loud 503; anything else re-raises for the default 500 handling.
+    from sqlalchemy.exc import StatementError as _StatementError
+
+    @app.exception_handler(_StatementError)
+    async def _statement_error_handler(request, exc):
+        cause = _unwrap_memory_error(exc)
+        if cause is not None:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"detail": str(cause)},
+            )
+        raise exc
 
     @app.get("/health")
     def health(db: SASession = Depends(get_db)):

@@ -191,7 +191,24 @@ def decrypt_memory(value: str, *, key: bytes | None = None) -> str:
     ) from last_error
 
 
-def decrypt_memory_with_keys(value: str, keys: list[bytes]) -> str:
+def unwrap_memory_error(exc: BaseException) -> BaseException | None:
+    """Walk an exception chain for a memory key/encryption error.
+
+    SQLAlchemy wraps ``process_bind_param`` failures in
+    ``sqlalchemy.exc.StatementError``, so a missing key on WRITE
+    surfaces as a StatementError whose cause is the real
+    ``MemoryKeyMissingError``. Callers that must fail with the clean
+    error (the service layer, the API error handler) unwrap with this
+    instead of reporting the wrapper.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (MemoryKeyMissingError, MemoryEncryptionError)):
+            return current
+        current = current.__cause__ or current.__context__
+    return None
     """Decrypt with an explicit key list (used by key rotation)."""
     if not keys:
         raise MemoryEncryptionError("No decryption key supplied.")
