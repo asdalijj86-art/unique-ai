@@ -60,6 +60,8 @@ tier" block fed by `GET /api/v1/status` + `GET /api/v1/cloud/status`.
 | Sync | `GET /api/v1/sync/changes` (history table: entity, operation, status incl. `conflicted`, version, timestamp; losing payload shown). `POST /api/v1/sync/conflicts/{id}/resolve` (`keep_new` / `keep_old`). `POST /api/v1/sync/restore/{id}` restores the preserved losing version — the new history row shows it as current. `GET /api/v1/sync/queue` + `POST /api/v1/sync/queue/drain` with the drained counts shown. |
 | Sessions & Devices | `GET /api/v1/sessions` + `GET /api/v1/devices` tables. `DELETE /api/v1/sessions/{id}` revokes one session; `DELETE /api/v1/devices/{device_id}` revokes a whole device; lists reload after each revoke. Revoking the session you are using signs you out (the next call 401s and the app shows the login screen). |
 | Account | `GET /api/v1/account/delete/status` + the two-step deletion flow: step 1 request (password re-auth, reason optional) → pending state with cancel (`POST .../cancel`) → step 2 confirm (password re-auth AGAIN + explicit confirm checkbox, `confirm=true`) → account deleted, user signed out. Wrong password at either step shows the 401 error and deletes nothing. Cancel clears the pending state. Retention limits are stated on screen (see `documentation/cloud-base.md` §6). |
+| Agents (Phase 5) | `GET /api/v1/agents` — the seven agents with lifecycle state (`running`/`paused`/`stopped`), live workspace status + profile dir, open tasks, permissions. Start/Pause/Resume/Stop buttons call `POST /api/v1/agents/{name}/{action}` (stop sends `confirm=true` after a confirm dialog). |
+| Controller (Phase 5) | Submit box → `POST /api/v1/controller/tasks`; routing table from `GET /api/v1/controller/routing` (retry limit 1 reassignment); recent tasks with progress + verification from `GET /api/v1/controller/tasks`; handoff trace from `GET /api/v1/controller/handoffs`. |
 | Offline indicator | Top-bar pill: `navigator.onLine` + API reachability (`/health` poll) + pending queue count from `GET /api/v1/sync/queue`. |
 
 ### Honest "not yet built" list (never fake controls)
@@ -68,8 +70,6 @@ Screens whose real backend belongs to a later phase say so in the
 UI (Settings drawer → "Not yet built — honest list", plus notes in
 the agent workspace and voice-settings drawers):
 
-- Agent task execution with the Central Agent Controller — Phase 5.
-  (Task assignment in the workspace drawer uses the Plan 1 task engine.)
 - Wake word "Hey Unique" + live alarm behaviour — Phase 7.
 - Four studios (Document, Media, Islamic, Game) + Study Studio
   content features — Phase 8.

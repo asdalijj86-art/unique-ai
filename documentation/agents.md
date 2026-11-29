@@ -239,3 +239,196 @@ agent, or empty target → `400`. Non-owner → `403`. No token → `401`.
   only — there is no background worker yet, so a task only runs while
   its API call (or service call) is executing. The Phase 7 engine
   adds queued/background execution.
+
+---
+
+# Master Plan 2 v3, Phase 5 — seven agents + Central Agent Controller (v3 §4/§5, supplement §1/§4/§5/§6)
+
+Phase 5 does NOT rebuild the agents. The seven agents above, their
+scopes, the equal-capabilities rule, the Core Brain, the task engine,
+the live workspaces and the permission system are the **reused Plan 1
+machinery** (branch `master-plan-1`, head `c1548b63` — `agents/`,
+`core_brain/`, `task_engine/`, `browser/`, `security/permissions.py`
+are byte-identical to that head in the Phase 5 branch). Phase 5 adds
+the v3 §4/§5 layer around them: the Controller, lifecycle control,
+the permission-checked tool surface, the versioned API, and the
+dashboard drawers. Where v3 §4/§5 and Plan 1 disagree, v3 governs;
+the agent design itself (same seven identities, same scope and
+permission spirit) is unchanged.
+
+## What is reused vs what is new
+
+| Reused from Plan 1 (c1548b63, unchanged) | New in Phase 5 |
+|---|---|
+| `agents/roster.py` — identities, specialties, capabilities, default routing | `agents/control.py` — per-agent Start/Pause/Resume/Stop, persisted, owner-only, audited |
+| `agents/service.py` — dispatch, run, status, history, reassign | `agents/tool_registry.py` — supplement §5 permission-checked tool surface over the one shared tool list |
+| `core_brain/brain.py`, `planning.py`, `intent.py`, `tools.py`, `providers/` — understand, decompose, route, answer, retry + fallback | `controller/service.py` — Central Agent Controller: routing table, decompose, submit, verification, handoff trace, restart restore |
+| `task_engine/engine.py` — distribution, workload assignment, bounded retry (1 reassignment), combined answer | `backend/main.py` — the `/api/v1/agents` + `/api/v1/controller/*` surface; emergency stop also halts all agents; startup restore |
+| `browser/manager.py` — one persistent profile per agent, honest `login_required` / `challenge_detected` | `frontend/` — Agents + Controller drawers (v1 calls only) |
+| `security/permissions.py` — the 6 named permissions; `security/lock.py` — Master Lock / emergency stop | `documentation/agents.md` — this section |
+
+Two small adaptations to reused code (behaviour identical):
+`core_brain/tools.py` gained a `default_tools()` factory so the brain
+and the permission-checked registry share one tool list;
+`agents/service.py` and `task_engine/engine.py` gained the lifecycle
+check (paused/stopped agents take no work and are never picked).
+
+## Agent scopes (v3 §4)
+
+| Agent | Scope — may do | May NOT do |
+|---|---|---|
+| ORION | Deep research, source verification, facts, reports | Nothing is forbidden by scope — scope is a default specialty, not a restriction (equal-capabilities rule). What an agent may NOT do is decided by its **permissions** (below) and its **lifecycle state**, never by its name. |
+| NOVA | Web search, sites, comparison | As ORION. |
+| PIXEL | Social content, posts, videos, accounts (publishing only with the owner's confirmation) | As ORION. |
+| ATLAS | Files, folders, organisation | As ORION. |
+| NEXUS | Programming, analysis, debugging, development | As ORION. |
+| QUANTUM | Data, calculation, charts, reports | As ORION. |
+| CHRONOS | Alarms, reminders, calendar, schedules (schedules/reminds via the task system; actual alarm sounding is Phase 7) | As ORION. |
+
+## Permissions (the 6 named, Plan 1 Phase 13 — preserved, amendments §C V3-9)
+
+`browse`, `send_publish`, `files`, `integrations`, `voice`, `tasks`.
+Every agent holds all six by default; the owner may revoke any per
+agent (Security panel / `POST /api/security/agents/{agent}/permissions`).
+Capabilities map to permissions (`research`/`web_search` → `browse`,
+`social_media` → `send_publish`, `files_documents` → `files`,
+`coding`/`data_analysis`/`scheduling` → `tasks`). **Agents can never
+change their own permissions** — there is no code path from an agent
+context to the permission endpoints (agent contexts get 403 there),
+and the same holds for lifecycle state.
+
+## Lifecycle control (supplement §4)
+
+`running` (default) → `paused` → `running` (`resume`/`start`);
+`running`/`paused` → `stopped` (`stop`, needs `confirm=true`);
+`stopped`/`paused` → `running` (`start`). Invalid transitions are
+409 and change nothing. State lives in `preferences`
+(`agents.<NAME>.state`), so it survives restart — a restart never
+silently restarts a stopped agent. A paused/stopped agent refuses
+new work (409) and is never picked by the Controller's load
+balancing; the Controller routes the same work to a running agent
+instead. The Global Emergency Stop
+(`POST /api/security/emergency-stop`) now also stops all seven agents
+(persisted, audited `agent.stopped`); after unlock they stay stopped
+until the owner starts them again.
+
+## Central Agent Controller (v3 §5)
+
+`controller/service.py::AgentController` over the reused task engine:
+
+- **Routing table** — every intent/capability → specialist agent →
+  the permission that step needs, read from the roster (one source of
+  truth). Exposed at `GET /api/v1/controller/routing`.
+- **Decompose** — `POST /api/v1/controller/decompose` understands a
+  request (Core Brain intent) and splits it into steps with the right
+  agent and dependencies, WITHOUT running it. This is the supplement
+  §1 entry point; the same plan runs on submit.
+- **Submit** — `POST /api/v1/controller/tasks` (201): decompose,
+  distribute by live workload, run, verify, return one unified
+  answer to the calling persona. Routing decides the agents — there
+  is no explicit-agent override on the Controller (run one agent
+  directly via `POST /api/agents/{name}/task`).
+- **Bounded retry** — `retry_limit = 1`: a failed subtask is retried
+  exactly once, with a DIFFERENT agent (never back to the one that
+  failed); after that it fails honestly, naming both agents and both
+  errors. Max 2 attempts per subtask, stated in every task response.
+- **Progress** — `done / total / percent` plus per-subtask status and
+  attempts, persisted on `distributed_tasks` / `agent_tasks`, visible
+  at `GET /api/v1/controller/tasks[/…]`.
+- **Verification before delivery** — `verification.verified` is true
+  only when every subtask has a real result, no subtask exceeded the
+  retry limit, the combined answer contains every finished subtask,
+  no subtask failed, and the parent status matches the subtasks.
+- **One agent's failure never stops the system** — the failed step
+  is reassigned, a failed dependency is skipped honestly, the parent
+  finishes `partially_failed` with the finished parts still
+  delivered.
+- **Handoff trace** — every move between agents (manual reassign and
+  automatic retry-reassign) is in the audit log and readable at
+  `GET /api/v1/controller/handoffs` (filterable by task id), with
+  from → to agents and the reason.
+- **Cooperation history, work history, error reports** — persisted
+  as `agent_tasks` rows + audit events (`agent.task_*`,
+  `task_engine.subtask_*`, `controller.restore`, `tool.*`); read them
+  through the task/agent history endpoints and `GET /api/security/audit`.
+
+## Tool Registry (supplement §5)
+
+`agents/tool_registry.py` — the same two shared tools the brain uses
+(`read_document` → permission `files`, timeout 30 s;
+`run_code` → permission `tasks`, timeout 35 s, owner-only on top),
+each registered with purpose, input/output schema, permission,
+timeout and a named test case. Calls are permission-checked (403 +
+`tool.denied` audit when revoked), wall-clock timed out (504), and
+logged (`tool.call` / `tool.failed` / `tool.timeout`). API:
+`GET /api/v1/controller/tools`,
+`POST /api/v1/controller/tools/{tool}/call` (400 unknown agent,
+403 revoked permission / non-owner code run, 404 unknown tool,
+502 tool failure, 504 timeout).
+
+## Restart restore (supplement §4)
+
+`controller.restore_interrupted_tasks` runs at app startup for every
+user AND on demand at `POST /api/v1/controller/restore`: `running`
+rows → `failed` with "Interrupted by restart — the task did not
+finish" (a `running` row after a restart means the process died
+mid-run, since execution is synchronous); `running` parents are
+recomputed from their subtasks (combined answer rebuilt from the
+finished parts); `pending`/`reassigned` rows are left open for
+resumption — never silently re-run, never fabricated. Idempotent.
+
+## API (v3 §4/§5, all versioned)
+
+Reads need any authenticated user (scoped to the caller); mutations
+are owner-only, 423 while the Master Lock is on, and refuse agent
+contexts on the control surfaces.
+
+| Endpoint | Notes |
+|---|---|
+| `GET /api/v1/agents` | Roster + `control_state`, `status` (`paused`/`stopped` while halted, else `idle`/`working`), `workspace` (status, profile dir, current URL/task), `permissions`, `open_task_count`. |
+| `GET /api/v1/agents/{name}` | One agent in full, with `recent_tasks` (10). Unknown agent → 404. |
+| `POST /api/v1/agents/{name}/start\|pause\|resume\|stop` | Lifecycle; stop needs `{"confirm": true}`. Invalid transition → 409. Agent context → 403. |
+| `GET /api/v1/controller/routing` | Routing table + `retry_limit` (1) + `max_attempts_per_subtask` (2). |
+| `POST /api/v1/controller/decompose` | `{request}` → `{intent, steps: [{index, title, agent, depends_on, tool}]}`. No execution. Empty → 400. |
+| `POST /api/v1/controller/tasks` (201) | `{request, persona?}` → task with `plan`, `progress`, `verification`, `handoffs`, `retry_limit`. Empty/bad persona → 400; no agent available → 409. |
+| `GET /api/v1/controller/tasks[?limit=]` | Newest first, with progress + verification. |
+| `GET /api/v1/controller/tasks/{id}` | One task in full. Unknown → 404. |
+| `GET /api/v1/controller/handoffs[?task_id=&limit=]` | Handoff trace, newest first. |
+| `GET /api/v1/controller/tools` | Registry with full §5 metadata. |
+| `POST /api/v1/controller/tools/{tool}/call` | `{agent?, args}` → `{tool, agent, result}`. See Tool Registry above. |
+| `POST /api/v1/controller/restore` | `{interrupted_tasks_failed, parents_recomputed, open_tasks_left}`. |
+
+## Dashboard
+
+Top-bar **Agents** button → drawer: the seven agents with lifecycle
+state, live workspace status + profile directory, open tasks,
+permissions, and Start/Pause/Resume/Stop controls (stop confirms
+first). Top-bar **Controller** button → drawer: a submit box for
+multi-step work, the routing table with the stated retry limit,
+recent tasks with progress + verification, and the handoff trace.
+Both drawers call only `/api/v1/*`.
+
+## Honest limits (Phase 5 — NOT built, NOT hidden)
+
+- **Live browser workspaces per agent are Phase 6's full build.**
+  Phase 5 reuses the Plan 1 workspace pattern (one persistent profile
+  per agent, `~/.unique-ai/workspaces/<AGENT>`) and proves separation
+  (T-5: distinct profile dirs, cross-agent use refused 403) — it does
+  not rebuild the Playwright layer and no live browser run is claimed
+  in this phase.
+- **Voice chain, wake word, alarms firing, studios, map,
+  integrations are later phases.** CHRONOS schedules/reminds via the
+  task system; actual alarm sounding is Phase 7.
+- **Per-person encrypted API-key store is still not wired up**
+  (Phase 9 decision — see `documentation/cloud-base.md` §9). Keys
+  remain environment-only.
+- **Live Gemini agent work is UNTESTED** (no key in this VM) — all
+  execution tests run against the labelled mock provider.
+- **No background worker yet** — a task only runs while its API call
+  is executing; progress is queryable afterwards because every row is
+  persisted.
+- **Service-worker cache version stays `unique-ai-shell-v1`**
+  (pinned by `tests/test_phase3_web_pwa.py`, which asserts the
+  literal string). Phase 5's `app.js` change therefore does not
+  invalidate old cached app shells; bumping it needs that test's
+  literal updated in a later phase.
