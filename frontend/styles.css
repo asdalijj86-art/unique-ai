@@ -131,13 +131,34 @@ input { font: inherit; }
 .history-list .hist-title { display: block; font-weight: 600; }
 .history-list .hist-meta { font-size: 12px; color: var(--muted); }
 
-/* ---------- center / map placeholder ---------- */
-.map-placeholder {
-  background: var(--navy-2); border: 1px dashed var(--border);
-  border-radius: 10px; padding: 14px; text-align: center;
+/* ---------- center / interactive world map (Phase 10, plan §7) ---------- */
+.map-search { display: flex; gap: 8px; margin-bottom: 6px; }
+.map-search input {
+  flex: 1; background: var(--navy-2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
 }
-.map-art { width: 100%; max-width: 340px; height: auto; }
-.map-status { margin: 8px 0 4px; }
+.map-search input:focus { outline: 2px solid var(--blue); }
+.map-status-line { font-size: 13px; min-height: 18px; margin: 2px 0 6px; }
+.map-results { list-style: none; margin: 0 0 8px; padding: 0; }
+.map-results li {
+  padding: 7px 9px; border-radius: 8px; cursor: pointer;
+  border: 1px solid transparent; font-size: 14px;
+}
+.map-results li:hover { background: var(--panel-2); border-color: var(--border); }
+.map-results li.selected { border-color: var(--gold); background: var(--panel-2); }
+.map-results .res-type { color: var(--muted); font-size: 12px; }
+.map {
+  height: 420px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--navy-2); overflow: hidden;
+}
+.map-info {
+  margin-top: 10px; background: var(--navy-2); border: 1px solid var(--border);
+  border-radius: 10px; padding: 10px 12px;
+}
+.map-info h3 { margin: 0 0 6px; }
+.map-info .btn { margin-top: 8px; }
+.map-attribution { font-size: 12px; margin: 8px 0 0; }
+.map-attribution a { color: var(--blue-light); }
 
 /* ---------- right panel ---------- */
 .kv { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 14px; }

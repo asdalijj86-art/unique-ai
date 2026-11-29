@@ -23,17 +23,32 @@ for the full justification.
 ## Files
 
 - `index.html` — layout: top bar, left / center / right panels, bottom
-  agent bar, login view, slide-over drawer.
+  agent bar, login view, slide-over drawer. The CENTER panel holds the
+  real interactive world map (Phase 10): city search box + results list,
+  `#map` container, selected-city info panel, Reset view / Clear marker
+  buttons.
 - `styles.css` — dark navy theme, electric blue + violet accents, subtle
-  gold details; avatar breathing/speaking animations.
+  gold details; avatar breathing/speaking animations; `.map`,
+  `.map-search`, `.map-results`, `.map-info` styles.
 - `app.js` — all wiring. Every control calls a real backend endpoint
   (`/api/brain/chat`, `/api/personas`, `/api/memory/conversations`,
-  `/api/agents`, `/api/workspaces/*`, `/api/system/*`).
+  `/api/agents`, `/api/workspaces/*`, `/api/system/*`). The map module
+  (Phase 10) initialises MapLibre, searches Nominatim (debounced, max
+  1 req/sec), flies to results, drops a gold marker and fills the info
+  panel with only the fields Nominatim returns.
+- `vendor/maplibre-gl.js` + `vendor/maplibre-gl.css` — MapLibre GL JS
+  5.7.0 vendored locally (from
+  https://unpkg.com/maplibre-gl@5.7.0/dist/), served as explicit routes
+  `GET /vendor/maplibre-gl.js` and `GET /vendor/maplibre-gl.css`. No CDN
+  is loaded at runtime. See `documentation/map.md`.
 
 ## Honest limits (by design, not by accident)
 
-- The CENTER panel is a labelled placeholder until Phase 10 adds the real
-  MapLibre interactive map. It is never a fake or static-image map.
+- The CENTER panel is the real MapLibre interactive world map (Phase
+  10): OpenStreetMap raster tiles, Nominatim city search, zoom/pan,
+  markers, selected-city info. Tiles and geocoding need internet; with
+  no connection the panel says so plainly instead of faking a map.
+  See `documentation/map.md`.
 - There is no voice-conversation button: streaming voice is Phase 11.
   The voice-settings panel shows the real configured voice per persona
   (from `GET /api/personas`) and says so plainly.

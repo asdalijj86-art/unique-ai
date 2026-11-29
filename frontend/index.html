@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>UNIQUE AI — Desktop Dashboard</title>
 <link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/vendor/maplibre-gl.css">
 </head>
 <body>
 <div id="loginView" class="login-view" hidden>
@@ -91,19 +92,21 @@
 
     <section class="panel center-panel" aria-label="World map">
       <h2>World map</h2>
-      <div class="map-placeholder" role="img" aria-label="Placeholder for the interactive world map arriving in Phase 10">
-        <svg viewBox="0 0 400 260" class="map-art" aria-hidden="true">
-          <circle cx="200" cy="130" r="110" fill="none" stroke="#2f7bff" stroke-width="1" opacity="0.5"/>
-          <circle cx="200" cy="130" r="70" fill="none" stroke="#8b5cf6" stroke-width="1" opacity="0.5"/>
-          <circle cx="200" cy="130" r="30" fill="none" stroke="#d4af37" stroke-width="1" opacity="0.7"/>
-          <line x1="200" y1="20" x2="200" y2="240" stroke="#2f7bff" stroke-width="1" opacity="0.3"/>
-          <line x1="90" y1="130" x2="310" y2="130" stroke="#2f7bff" stroke-width="1" opacity="0.3"/>
-          <polygon points="200,42 208,60 200,56 192,60" fill="#d4af37"/>
-          <text x="200" y="36" fill="#d4af37" font-size="13" text-anchor="middle">N</text>
-        </svg>
-        <p class="map-status"><strong>Interactive map arrives in Phase 10.</strong></p>
-        <p class="muted">This panel is a placeholder, not a map. Phase 10 adds the real MapLibre world map: city search, labels, zoom and pan, location markers and selected-city information. No static map image is used as a substitute.</p>
+      <div class="map-search">
+        <input id="mapSearchInput" type="text" placeholder="Search a city, e.g. Muscat" autocomplete="off" aria-label="Search for a city">
+        <button id="mapSearchBtn" class="btn btn-primary btn-small" type="button">Search</button>
+        <button id="mapResetBtn" class="btn btn-small" type="button" title="Return to the world view">Reset view</button>
       </div>
+      <p id="mapSearchStatus" class="map-status-line muted" role="status"></p>
+      <ul id="mapSearchResults" class="map-results" aria-label="City search results"></ul>
+      <div id="map" class="map" role="application" aria-label="Interactive world map — drag to pan, scroll to zoom, arrow keys pan when the map is focused"></div>
+      <p id="mapError" class="form-error" role="alert" hidden></p>
+      <div id="mapInfo" class="map-info" hidden>
+        <h3 id="mapInfoName">Selected city</h3>
+        <dl id="mapInfoDetails" class="kv"></dl>
+        <button id="mapClearBtn" class="btn btn-small" type="button">Clear marker</button>
+      </div>
+      <p class="map-attribution muted">Tiles &copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors &middot; City search: Nominatim / OpenStreetMap &middot; Map library: MapLibre GL JS, vendored locally (see documentation/map.md).</p>
       <div class="center-live">
         <h3>Right now</h3>
         <p id="centerLive" class="muted">Loading&hellip;</p>
@@ -143,6 +146,7 @@
   <div id="drawerBody" class="drawer-body"></div>
 </aside>
 
+<script src="/vendor/maplibre-gl.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

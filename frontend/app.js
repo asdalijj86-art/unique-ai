@@ -81,6 +81,201 @@
     $("loginView").hidden = true;
     $("appView").hidden = false;
     refreshAll();
+    initMap();
+  }
+
+  /* ---------- interactive world map (Phase 10, plan §7) ---------- */
+  /* MapLibre GL JS (vendored in frontend/vendor/), OpenStreetMap raster
+     tiles (free, no key), Nominatim geocoder (free, no key, 1 req/sec).
+     No static map image anywhere. Only fields Nominatim actually
+     returns are shown — population and anything else it does not return
+     are never invented. */
+  var MAP_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+  var MAP_TILE_ATTRIBUTION = "© OpenStreetMap contributors";
+  var GEOCODER_URL = "https://nominatim.openstreetmap.org/search";
+  var MAP_HOME = { center: [0, 20], zoom: 2 };
+  state.map = null;
+  state.mapMarker = null;
+  state.mapReady = false;
+  state.mapTileErrors = 0;
+  state.mapSelected = null;
+  state.mapSearchSeq = 0;
+  state.mapLastGeocodeAt = 0;
+  state.mapSearchTimer = null;
+
+  function mapState() {
+    var m = state.map;
+    return {
+      ready: state.mapReady,
+      zoom: m ? m.getZoom() : null,
+      center: m ? m.getCenter().toArray() : null,
+      marker: state.mapSelected ? { lat: state.mapSelected.lat, lon: state.mapSelected.lon, name: state.mapSelected.name } : null,
+      tileErrors: state.mapTileErrors,
+    };
+  }
+  function initMap() {
+    if (state.map) { state.map.resize(); return; }
+    var container = $("map");
+    if (!container) return;
+    if (typeof maplibregl === "undefined") {
+      var err = $("mapError");
+      err.textContent = "The map library (MapLibre GL JS) did not load — /vendor/maplibre-gl.js is missing or blocked. Tiles and search need it.";
+      err.hidden = false;
+      return;
+    }
+    try {
+      var map = new maplibregl.Map({
+        container: container,
+        style: {
+          version: 8,
+          sources: {
+            osm: {
+              type: "raster",
+              tiles: [MAP_TILE_URL],
+              tileSize: 256,
+              attribution: MAP_TILE_ATTRIBUTION,
+              maxzoom: 19,
+            },
+          },
+          layers: [{ id: "osm", type: "raster", source: "osm" }],
+        },
+        center: MAP_HOME.center,
+        zoom: MAP_HOME.zoom,
+        attributionControl: { compact: true },
+      });
+      state.map = map;
+      map.addControl(new maplibregl.NavigationControl({ showCompass: true }), "top-right");
+      map.on("load", function () {
+        state.mapReady = true;
+        window.__uniqueMap = mapState();
+      });
+      map.on("move", function () { window.__uniqueMap = mapState(); });
+      map.on("moveend", function () { window.__uniqueMap = mapState(); });
+      map.on("error", function (e) {
+        // Tile failures (offline, blocked tile host) are counted and
+        // reported honestly instead of silently showing an empty map.
+        var msg = (e && e.error && e.error.message) || "";
+        if (/tile/i.test(msg) || (e && e.sourceId === "osm")) {
+          state.mapTileErrors += 1;
+          var errEl = $("mapError");
+          errEl.textContent = "Map tiles could not be loaded (" + state.mapTileErrors + " tile error" + (state.mapTileErrors === 1 ? "" : "s") + ") — check the internet connection. Search still works; the map retries when tiles are reachable.";
+          errEl.hidden = false;
+        }
+        window.__uniqueMap = mapState();
+      });
+      window.__uniqueMap = mapState();
+    } catch (e) {
+      var err2 = $("mapError");
+      err2.textContent = "The map could not be started: " + e.message;
+      err2.hidden = false;
+    }
+  }
+  function searchCities(query) {
+    query = (query || "").trim();
+    var statusEl = $("mapSearchStatus");
+    var listEl = $("mapSearchResults");
+    if (query.length < 2) {
+      statusEl.textContent = "Type at least 2 characters to search for a city.";
+      listEl.innerHTML = "";
+      return;
+    }
+    var seq = ++state.mapSearchSeq;
+    statusEl.textContent = "Searching…";
+    // Nominatim usage policy: max 1 request per second. Enforce it
+    // client-side so typing never hammers the service.
+    var waitMs = Math.max(0, 1000 - (Date.now() - state.mapLastGeocodeAt));
+    setTimeout(function () {
+      if (seq !== state.mapSearchSeq) return; // a newer search superseded this one
+      state.mapLastGeocodeAt = Date.now();
+      fetch(GEOCODER_URL + "?format=jsonv2&addressdetails=1&accept-language=en&limit=8&q=" + encodeURIComponent(query), {
+        headers: { "Accept": "application/json" },
+      }).then(function (res) {
+        if (!res.ok) throw new Error("Geocoder answered HTTP " + res.status);
+        return res.json();
+      }).then(function (results) {
+        if (seq !== state.mapSearchSeq) return;
+        renderSearchResults(results || [], query);
+      }).catch(function (err) {
+        if (seq !== state.mapSearchSeq) return;
+        statusEl.textContent = "City search failed: " + err.message + " — check the internet connection and try again.";
+        listEl.innerHTML = "";
+      });
+    }, waitMs);
+  }
+  function renderSearchResults(results, query) {
+    var statusEl = $("mapSearchStatus");
+    var listEl = $("mapSearchResults");
+    listEl.innerHTML = "";
+    if (!results.length) {
+      statusEl.textContent = "No places found for “" + query + "”. Try a different spelling.";
+      return;
+    }
+    statusEl.textContent = results.length + " result" + (results.length === 1 ? "" : "s") + " — click one to fly there.";
+    results.forEach(function (r) {
+      var li = document.createElement("li");
+      li.tabIndex = 0;
+      li.setAttribute("role", "button");
+      var label = r.display_name || r.name || "Unnamed place";
+      li.innerHTML = "<span>" + esc(label) + "</span> " +
+        "<span class=\"res-type\">" + esc((r.type || r.class || "") + (r.address && r.address.country ? " · " + r.address.country : "")) + "</span>";
+      li.addEventListener("click", function () { selectCity(r, li); });
+      li.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectCity(r, li); } });
+      listEl.appendChild(li);
+    });
+    if (state.mapEnterSelect) {
+      state.mapEnterSelect = false;
+      var top = listEl.querySelector("li");
+      if (top) top.click();
+    }
+  }
+  function selectCity(result, li) {
+    if (!state.map) return;
+    var lat = parseFloat(result.lat), lon = parseFloat(result.lon);
+    if (isNaN(lat) || isNaN(lon)) return;
+    var name = result.name || (result.display_name || "").split(",")[0] || "Selected place";
+    state.mapSelected = { lat: lat, lon: lon, name: name };
+    document.querySelectorAll("#mapSearchResults li").forEach(function (el) { el.classList.remove("selected"); });
+    if (li) li.classList.add("selected");
+    state.map.flyTo({ center: [lon, lat], zoom: 10, essential: true });
+    if (state.mapMarker) state.mapMarker.remove();
+    state.mapMarker = new maplibregl.Marker({ color: "#d4af37" })
+      .setLngLat([lon, lat])
+      .setPopup(new maplibregl.Popup({ offset: 24 }).setText(name))
+      .addTo(state.map);
+    state.mapMarker.togglePopup();
+    // Info panel — only fields Nominatim returned, nothing invented.
+    $("mapInfoName").textContent = name;
+    var addr = result.address || {};
+    var rows = [
+      ["Full name", result.display_name || name],
+      ["Type", (result.class ? result.class + " / " : "") + (result.type || "—")],
+      ["Country", addr.country || "—"],
+      ["State / region", addr.state || "—"],
+      ["City / town", addr.city || addr.town || addr.village || addr.municipality || "—"],
+      ["Postcode", addr.postcode || "—"],
+      ["Latitude", lat.toFixed(5)],
+      ["Longitude", lon.toFixed(5)],
+    ];
+    if (result.importance != null) rows.push(["Nominatim importance", String(result.importance)]);
+    $("mapInfoDetails").innerHTML = rows.map(function (row) {
+      return "<dt>" + esc(row[0]) + "</dt><dd>" + esc(row[1]) + "</dd>";
+    }).join("");
+    $("mapInfo").hidden = false;
+    $("mapSearchStatus").textContent = "Showing “" + name + "” on the map.";
+    window.__uniqueMap = mapState();
+  }
+  function clearMapSelection() {
+    if (state.mapMarker) { state.mapMarker.remove(); state.mapMarker = null; }
+    state.mapSelected = null;
+    $("mapInfo").hidden = true;
+    document.querySelectorAll("#mapSearchResults li").forEach(function (el) { el.classList.remove("selected"); });
+    $("mapSearchStatus").textContent = "Marker cleared.";
+    window.__uniqueMap = mapState();
+  }
+  function resetMapView() {
+    if (!state.map) return;
+    state.map.flyTo({ center: MAP_HOME.center, zoom: MAP_HOME.zoom, essential: true });
+    $("mapSearchStatus").textContent = "Back to the world view.";
   }
 
   /* ---------- health / status pill ---------- */
@@ -641,7 +836,30 @@
     });
   });
 
-  /* ---------- wiring ---------- */
+  /* ---------- map search wiring ---------- */
+  $("mapSearchBtn").addEventListener("click", function () {
+    clearTimeout(state.mapSearchTimer);
+    searchCities($("mapSearchInput").value);
+  });
+  $("mapSearchInput").addEventListener("input", function () {
+    clearTimeout(state.mapSearchTimer);
+    state.mapSearchTimer = setTimeout(function () { searchCities($("mapSearchInput").value); }, 500);
+  });
+  $("mapSearchInput").addEventListener("keydown", function (e) {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    clearTimeout(state.mapSearchTimer);
+    // Enter with results already shown: pick the top one. Enter with no
+    // results yet: search now and auto-pick the top result when it lands.
+    var first = document.querySelector("#mapSearchResults li");
+    if (first) { first.click(); return; }
+    state.mapEnterSelect = true;
+    searchCities($("mapSearchInput").value);
+  });
+  $("mapResetBtn").addEventListener("click", resetMapView);
+  $("mapClearBtn").addEventListener("click", clearMapSelection);
+
+  /* ---------- chat form wiring ---------- */
   $("chatForm").addEventListener("submit", function (e) {
     e.preventDefault();
     var input = $("chatInput");

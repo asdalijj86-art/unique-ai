@@ -78,12 +78,17 @@ later phase is labelled honestly and has no pretend button.
 
 ### Center panel — world map
 
-A labelled placeholder, not a map: a compass-rose graphic with the text
-"Interactive map arrives in Phase 10" and the list of what Phase 10
-adds (MapLibre, city search, labels, zoom/pan, markers, city info). No
-static map image is used as a substitute — that would violate plan §7.
-Below it, a "Right now" line shows live agent workload from
-`GET /api/agents`.
+A real interactive MapLibre world map (Phase 10, plan §7 — see
+`documentation/map.md`): vendored MapLibre GL JS 5.7.0, OpenStreetMap
+raster tiles with city labels, a Nominatim city-search box with a
+results list (debounced, max 1 request/sec), zoom +/- and compass via
+MapLibre's navigation control, drag/scroll/keyboard pan and zoom, a
+gold marker + popup on the selected city, a selected-city info panel
+(name, type, country, state, city, postcode, latitude, longitude —
+only fields Nominatim returns), "Reset view" and "Clear marker"
+buttons. No static map image is used as a substitute — that would
+violate plan §7. Below it, a "Right now" line shows live agent
+workload from `GET /api/agents`.
 
 ### Right panel — system, resources, agents, security
 
@@ -124,7 +129,7 @@ screenshot (`GET .../screenshot`, rendered as an image), and close
   disk_used_percent, uptime_seconds}, counts: {users, active_sessions,
   audit_events, conversations, memories, open_agent_tasks,
   distributed_tasks}, providers, secrets_encrypted, workspaces:
-  [{agent, status}], features: {interactive_map: {available: false,
+  [{agent, status}], features: {interactive_map: {available: true,
   phase: 10, ...}, voice_conversation: {available: false, phase: 11,
   ...}}}`. Readings that are unavailable on a platform are `null`,
   never invented.
@@ -139,7 +144,6 @@ and limit.
 
 ## What is honestly NOT in this phase
 
-- Interactive world map — Phase 10 (MapLibre).
 - Voice conversation (STT/TTS/streaming, speed/volume) — Phase 11.
 - Emergency stop / agent permissions / audit-log UI beyond the activity
   list — Phase 13.

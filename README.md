@@ -48,7 +48,7 @@ UNIQUE-AI/
 - [ ] Phase 7 — Task distribution engine
 - [ ] Phase 8 — Seven live browser workspaces
 - [ ] Phase 9 — Desktop dashboard + avatars
-- [ ] Phase 10 — Interactive world map (MapLibre)
+- [x] Phase 10 — Interactive world map (MapLibre) (see `documentation/map.md`)
 - [ ] Phase 11 — Voice system
 - [ ] Phase 12 — Integrations
 - [ ] Phase 13 — Security, emergency stop, logs, backups

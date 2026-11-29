@@ -43,8 +43,8 @@ def test_dashboard_index_served(client):
         "avatarUnica",
     ):
         assert marker in body
-    # Honest Phase 10/11 labels, never a fake map or fake voice button.
-    assert "Interactive map arrives in Phase 10" in body
+    # Honest Phase 11 label; the Phase 10 map is real now (see tests/test_map.py).
+    assert "Interactive map arrives in Phase 10" not in body
     assert "Voice conversation arrives in Phase 11" in body
     # Own avatars only — no Stonic silhouette anywhere in the dashboard.
     assert "silhouette" not in body.lower()
@@ -112,8 +112,8 @@ def test_system_status_owner_payload(client):
         "ORION", "NOVA", "PIXEL", "ATLAS", "NEXUS", "QUANTUM", "CHRONOS",
     ]
     assert all(w["status"] == "closed" for w in data["workspaces"])
-    # Honest feature map: map and voice are NOT available yet.
-    assert data["features"]["interactive_map"]["available"] is False
+    # Honest feature map: the map is available (Phase 10); voice is not (Phase 11).
+    assert data["features"]["interactive_map"]["available"] is True
     assert data["features"]["interactive_map"]["phase"] == 10
     assert data["features"]["voice_conversation"]["available"] is False
     assert data["features"]["voice_conversation"]["phase"] == 11

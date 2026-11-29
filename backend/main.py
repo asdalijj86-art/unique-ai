@@ -1541,9 +1541,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ],
             features={
                 "interactive_map": SystemFeatureResponse(
-                    available=False,
+                    available=True,
                     phase=10,
-                    note="Interactive MapLibre world map arrives in Phase 10.",
+                    note="Interactive MapLibre world map: city search, zoom/pan, markers, selected-city info.",
                 ),
                 "voice_conversation": SystemFeatureResponse(
                     available=False,
@@ -1599,6 +1599,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def dashboard_styles():
         return FileResponse(
             os.path.join(_frontend_dir, "styles.css"), media_type="text/css"
+        )
+
+    # Phase 10 (plan §7): the MapLibre GL JS library is VENDORED under
+    # frontend/vendor/ (no CDN dependency at runtime). Only these two
+    # exact files are served — no open directory listing, and unknown
+    # /api paths still 404 (see tests/test_map.py).
+    @app.get("/vendor/maplibre-gl.js", include_in_schema=False)
+    def dashboard_maplibre_js():
+        return FileResponse(
+            os.path.join(_frontend_dir, "vendor", "maplibre-gl.js"),
+            media_type="application/javascript",
+        )
+
+    @app.get("/vendor/maplibre-gl.css", include_in_schema=False)
+    def dashboard_maplibre_css():
+        return FileResponse(
+            os.path.join(_frontend_dir, "vendor", "maplibre-gl.css"),
+            media_type="text/css",
         )
 
     return app
