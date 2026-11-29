@@ -557,17 +557,32 @@ class WorkspaceManager:
             try:
                 if action == "navigate":
                     result = self.navigate(agent, step.get("url") or "")
-                    outcome = {"action": action, "status": "ok", **result}
+                    outcome = {
+                        **result,
+                        "action": action,
+                        "status": "ok",
+                        "workspace_status": result.get("status"),
+                    }
                 elif action == "search":
                     result = self.search(
                         agent,
                         step.get("query") or "",
                         engine=step.get("engine"),
                     )
-                    outcome = {"action": action, "status": "ok", **result}
+                    outcome = {
+                        **result,
+                        "action": action,
+                        "status": "ok",
+                        "workspace_status": result.get("status"),
+                    }
                 elif action == "read":
                     result = self.read_page(agent)
-                    outcome = {"action": action, "status": "ok", **result}
+                    outcome = {
+                        **result,
+                        "action": action,
+                        "status": "ok",
+                        "workspace_status": result.get("status"),
+                    }
                 elif action == "fill":
                     result = self.fill_form(
                         agent,
@@ -575,12 +590,18 @@ class WorkspaceManager:
                         submit_selector=step.get("submit_selector"),
                         confirm=bool(step.get("confirm", False)),
                     )
-                    outcome = {"action": action, "status": "ok", **result}
+                    outcome = {
+                        **result,
+                        "action": action,
+                        "status": "ok",
+                        "workspace_status": result.get("status"),
+                    }
                 else:  # screenshot
                     png = self.screenshot(agent)
                     outcome = {
                         "action": action,
                         "status": "ok",
+                        "workspace_status": "ready",
                         "size_bytes": len(png),
                     }
             except WorkspaceError as exc:
@@ -600,7 +621,9 @@ class WorkspaceManager:
                 }
             # A step that ran but met a gate / no results is also a
             # failure — stop honestly instead of carrying on blind.
-            step_status = outcome.get("status")
+            # (The step's own outcome stays "ok"; the WORKSPACE
+            # status it ended in is what names the failure.)
+            step_status = outcome.get("workspace_status")
             if step_status in ("error", "challenge_detected", "login_required"):
                 failed = {
                     "action": action,
