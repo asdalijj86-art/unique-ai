@@ -72,6 +72,33 @@ def _record_version(conn, version: int) -> None:
     )
 
 
+# Columns added to pre-existing tables by earlier phases (Phase 5:
+# ``memories.project_id``; Phase 7: the ``agent_tasks``
+# distributed-task link). ``create_all`` never adds a column to a
+# table that already exists, so these are ensured explicitly — the
+# old ``init_db`` did the same with raw SQLite ALTER TABLE. Kept
+# here so a genuine pre-Phase-7 database still migrates.
+_LEGACY_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("memories", "project_id", "INTEGER"),
+    ("agent_tasks", "distributed_task_id", "INTEGER"),
+    ("agent_tasks", "step_index", "INTEGER"),
+    ("agent_tasks", "depends_on", "TEXT"),
+    ("agent_tasks", "attempts", "INTEGER"),
+)
+
+
+def _ensure_legacy_columns(conn, dialect_name: str) -> None:
+    """Add the pre-Phase-2 columns to tables that already exist
+    without them (no-op when the table is missing — ``create_all``
+    creates it with the columns — or when the column is present)."""
+    inspector = inspect(conn)
+    existing_tables = set(inspector.get_table_names())
+    for table, column, ddl_type in _LEGACY_COLUMNS:
+        if table not in existing_tables:
+            continue
+        _ensure_column(conn, dialect_name, table, column, ddl_type)
+
+
 def _ensure_column(conn, dialect_name: str, table: str, column: str, ddl_type: str) -> None:
     """Add ``column`` to ``table`` if it is not already there.
 
@@ -100,14 +127,20 @@ def apply_migrations(engine) -> int:
         if current < 1:
             # v1 — the whole Plan 1 base schema (no-op on a fresh DB
             # beyond create_all; on an existing DB it creates only
-            # the tables that are missing).
+            # the tables that are missing) + the legacy columns for
+            # tables that already exist without them (Phase 5/7).
             Base.metadata.create_all(bind=engine)
+            _ensure_legacy_columns(conn, engine.dialect.name)
             _record_version(conn, 1)
             current = 1
         if current < 2:
             # v2 — Phase 2 tables (create_all is idempotent) + the
             # per-device columns on the pre-existing sessions table.
+            # Legacy columns are ensured again: a database that
+            # recorded v1 before this code existed must still gain
+            # them.
             Base.metadata.create_all(bind=engine)
+            _ensure_legacy_columns(conn, engine.dialect.name)
             for column, ddl_type in (
                 ("device_id", "VARCHAR(128)"),
                 ("device_name", "VARCHAR(128)"),
