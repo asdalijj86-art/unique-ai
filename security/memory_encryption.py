@@ -209,16 +209,3 @@ def unwrap_memory_error(exc: BaseException) -> BaseException | None:
             return current
         current = current.__cause__ or current.__context__
     return None
-    """Decrypt with an explicit key list (used by key rotation)."""
-    if not keys:
-        raise MemoryEncryptionError("No decryption key supplied.")
-    last_error: Exception | None = None
-    for candidate in keys:
-        try:
-            return decrypt_memory(value, key=candidate)
-        except MemoryEncryptionError as exc:
-            last_error = exc
-            continue
-    raise MemoryEncryptionError(
-        "Could not decrypt memory with any supplied key."
-    ) from last_error
