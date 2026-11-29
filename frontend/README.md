@@ -41,6 +41,17 @@ for the full justification.
   https://unpkg.com/maplibre-gl@5.7.0/dist/), served as explicit routes
   `GET /vendor/maplibre-gl.js` and `GET /vendor/maplibre-gl.css`. No CDN
   is loaded at runtime. See `documentation/map.md`.
+- `manifest.webmanifest` + `sw.js` + `icons/icon-192.png` +
+  `icons/icon-512.png` — the Phase 3 PWA (Master Plan 2 v3, reordered
+  phase 3, Chromebook-first): standalone display, navy theme, real
+  PNG icons drawn programmatically, service worker caching the app
+  shell (`unique-ai-shell-v1`) with a network-first `/api/*` and an
+  honest 503 offline fallback. Served as explicit routes
+  (`/manifest.webmanifest`, `/sw.js` from the root so its scope covers
+  the app, `/icons/icon-*.png`). Registered from `app.js`
+  (`navigator.serviceWorker.register("/sw.js")`). See
+  `documentation/web-pwa.md` for install steps, the screen→endpoint
+  map, offline behaviour and honest limits.
 
 ## Honest limits (by design, not by accident)
 
@@ -81,6 +92,21 @@ for the full justification.
   Live biometric verification on a real device is UNTESTED in this VM
   (no authenticator hardware); the ceremony code is unit-tested with
   real P-256 keys.
+
+- The TOP BAR has real Phase 3 screens (Master Plan 2 v3, reordered
+  phase 3): **Cloud** (free-tier providers, honest "no true 24/7",
+  wake check), **Sync** (change history, conflict resolve, restore
+  the losing version, offline queue + drain), **Sessions** (per-device
+  sessions/devices, revoke one session or one device), **Account**
+  (two-step deletion with password re-auth at both steps + cancel),
+  and an **Offline** pill (browser state + API reachability + queued
+  count) that lists what is unavailable offline. The home screen
+  shows a "Cloud — free tier" block from `GET /api/v1/status`.
+  Screens whose backend belongs to a later phase say so plainly
+  (Settings → "Not yet built — honest list"): agents/Controller
+  (Phase 5), wake word + alarm (Phase 7), studios + Study Studio
+  (Phase 8), integration actions beyond drafts (Phase 9). See
+  `documentation/web-pwa.md`.
 
 ## Run it
 

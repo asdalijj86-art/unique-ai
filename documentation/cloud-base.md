@@ -210,16 +210,23 @@ session with its device (identifiers, not secrets).
 ## 9. What Phase 2 does NOT do (open items)
 
 - **Per-person encrypted API-key store: NOT wired up — KNOWN GAP,
-  NOT built here.** Verification finding (§9): `encrypt_secret` is
-  never called for API keys; keys are env-only (`GEMINI_API_KEY`);
-  no Secret model, no API-key endpoints. This is a Phase 9 decision
+  NOT built here, and STILL not wired up after Phase 3 (2026-11-29).**
+  Verification finding (§9): `encrypt_secret` is never called for API keys; keys are env-only (`GEMINI_API_KEY`);
+  no Secret model, no API-key endpoints. The Phase 3 dashboard says
+  so on screen (Settings → "Not yet built"). This is a Phase 9 decision
   item. Do not treat env-only keys as the finished design without
   his decision.
 - **Live Postgres / live cloud: NOT verified here.** No Neon
   account, no live Postgres server, no deployed host in this VM.
   Postgres is dialect-compiled + driver-installed; live Neon + live
   wake (T-25 full method) need his account + Phase 11.
-- **Account-deletion UI:** backend only; UI in Phase 3.
+- **Account-deletion UI:** backend only; UI in Phase 3. — **DONE in
+  Phase 3** (Account screen, two-step flow; see
+  `documentation/web-pwa.md` §2).
+- **Moji capability check: STILL open after Phase 3 (2026-11-29).**
+  No Moji capability document exists anywhere reachable; the check
+  still needs (a) a written capability checklist and (b) his laptop.
+  Nothing about Moji was invented in Phase 2 or Phase 3.
 - **V3-4 (size <1 GB):** working basis is TARGET, not hard gate
   (amendments §F) — not re-decided here.
 - **V3-10 (placement):** working basis is workspaces local + task
