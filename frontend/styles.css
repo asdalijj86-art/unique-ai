@@ -260,6 +260,18 @@ input { font: inherit; }
   .agent-cards { grid-template-columns: repeat(2, 1fr); }
 }
 
+/* ---------- Phase 3 (web app/PWA): Cloud / Sync / Sessions / Account ---------- */
+.drawer-body select {
+  background: var(--navy-2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px;
+  font: inherit; max-width: 100%;
+}
+.drawer-body label { display: block; margin: 8px 0; }
+.drawer-body label input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--blue); vertical-align: middle; margin-right: 6px; }
+.sync-history .int-card, .sync-queue .int-card, .sessions-list .int-card, .devices-list .int-card { margin: 10px 0; }
+.account-flow input { display: block; width: 100%; margin: 8px 0; }
+.account-flow .btn { margin: 6px 6px 0 0; }
+
 /* ---------- security panel (Phase 13, plan §12) ---------- */
 .lock-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;

@@ -6,6 +6,9 @@
 <title>UNIQUE AI — Desktop Dashboard</title>
 <link rel="stylesheet" href="/styles.css">
 <link rel="stylesheet" href="/vendor/maplibre-gl.css">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0a1128">
+<link rel="apple-touch-icon" href="/icons/icon-192.png">
 </head>
 <body>
 <div id="loginView" class="login-view" hidden>
@@ -38,7 +41,12 @@
   <header class="topbar">
     <div class="brand"><span class="logo-orb"></span><span class="brand-name">UNIQUE AI</span></div>
     <span id="statusPill" class="status-pill status-unknown" title="Backend health (/health)">Checking&hellip;</span>
+    <span id="offlinePill" class="status-pill status-online" title="Connection state — online/offline and queued work">Online</span>
     <div class="topbar-spacer"></div>
+    <button id="cloudBtn" class="topbar-btn" type="button" title="Cloud status — free-tier providers, sleep limits, wake check">Cloud</button>
+    <button id="syncBtn" class="topbar-btn" type="button" title="Sync — change history, conflicts, restore, offline queue">Sync</button>
+    <button id="sessionsBtn" class="topbar-btn" type="button" title="Sessions &amp; devices — per-device sign-ins, revoke">Sessions</button>
+    <button id="accountBtn" class="topbar-btn" type="button" title="Account — profile and account deletion">Account</button>
     <button id="notificationsBtn" class="topbar-btn" type="button" title="Notifications — recent security activity">Notifications <span id="notifBadge" class="badge" hidden>0</span></button>
     <button id="securityBtn" class="topbar-btn" type="button" title="Security — Master Lock, audit trail, backup, agent permissions, biometrics">Security</button>
     <button id="integrationsBtn" class="topbar-btn" type="button" title="Integrations — WhatsApp, Facebook, Instagram, TikTok, YouTube, Gmail, Drive, Calendar">Integrations</button>
@@ -130,6 +138,9 @@
     <section class="panel right-panel" aria-label="System and agents">
       <h2>System</h2>
       <dl id="systemInfo" class="kv"></dl>
+      <h2>Cloud — free tier</h2>
+      <dl id="cloudInfo" class="kv"></dl>
+      <p id="cloudNote" class="muted">Loading cloud status&hellip;</p>
       <h2>Resource monitoring</h2>
       <div id="resourceBars" class="resource-bars"></div>
       <h2>Agent activity</h2>

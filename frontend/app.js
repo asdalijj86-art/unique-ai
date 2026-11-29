@@ -13,6 +13,11 @@
     personas: [],
     agents: [],
     typingTimer: null,
+    // Phase 3 (web app/PWA): browser online state + API reachability
+    // + queued offline work, for the top-bar offline indicator.
+    online: (typeof navigator !== "undefined" && typeof navigator.onLine === "boolean") ? navigator.onLine : true,
+    apiReachable: true,
+    queuedCount: 0,
   };
 
   /* Phase 11 voice conversation (plan §10): browser mic via
@@ -301,6 +306,7 @@
   /* ---------- health / status pill ---------- */
   function pollHealth() {
     fetch("/health").then(function (res) {
+      state.apiReachable = !!res.ok;
       var pill = $("statusPill");
       if (res.ok) {
         pill.textContent = "Online";
@@ -311,11 +317,80 @@
         pill.className = "status-pill status-offline";
         pill.title = "Backend answered with HTTP " + res.status;
       }
+      updateOfflinePill();
     }).catch(function () {
+      state.apiReachable = false;
       var pill = $("statusPill");
       pill.textContent = "Offline";
       pill.className = "status-pill status-offline";
       pill.title = "Backend unreachable";
+      updateOfflinePill();
+    });
+  }
+
+  /* ---------- Phase 3: offline indicator + cloud summary ---------- */
+  /* v3 §13/§18: offline, only the local features keep working
+     (local memory, local task queue, Piper, Whisper, alarm, Master
+     Lock, local files, local settings). Everything online-only is
+     listed here so the user is never left guessing. */
+  var OFFLINE_UNAVAILABLE = [
+    "Gemini cloud AI",
+    "Web search and live websites",
+    "Cloud sync and backup",
+    "Online integrations",
+    "Map tiles and city search",
+  ];
+  function updateOfflinePill() {
+    var pill = $("offlinePill");
+    if (!pill) return;
+    var offline = !state.online || !state.apiReachable;
+    if (offline) {
+      pill.textContent = "Offline" + (state.queuedCount > 0 ? " · " + state.queuedCount + " queued" : "");
+      pill.className = "status-pill status-offline";
+      pill.title = "Offline — unavailable now: " + OFFLINE_UNAVAILABLE.join(", ") +
+        (state.queuedCount > 0 ? ". " + state.queuedCount + " queued item(s) will sync on reconnect." : " Local features keep working.");
+    } else {
+      pill.textContent = "Online" + (state.queuedCount > 0 ? " · " + state.queuedCount + " queued" : "");
+      pill.className = "status-pill status-online";
+      pill.title = "Online — the server is reachable." +
+        (state.queuedCount > 0 ? " " + state.queuedCount + " queued item(s) waiting to sync." : "");
+    }
+  }
+  function loadQueueCount() {
+    if (!state.token) return Promise.resolve();
+    return api("/api/v1/sync/queue").then(function (rows) {
+      if (!rows) return;
+      state.queuedCount = rows.filter(function (r) { return r.status === "pending"; }).length;
+      updateOfflinePill();
+    }).catch(function () { /* queue count is a bonus, not a failure */ });
+  }
+  function loadCloudSummary() {
+    if (!state.token) return Promise.resolve();
+    return api("/api/v1/status").then(function (s) {
+      if (!s) return;
+      var cloud = s.cloud || {};
+      $("cloudInfo").innerHTML =
+        "<dt>API</dt><dd>v" + esc(s.api_version) + " · app " + esc(s.app_version) + "</dd>" +
+        "<dt>Database</dt><dd>" + esc(s.database.backend || "?") + (s.database.cloud ? " (cloud)" : " (local)") + " · schema v" + esc(String(s.schema_version)) + "</dd>" +
+        "<dt>Master Lock</dt><dd>" + (s.locked ? "ON — changes locked" : "Off") + "</dd>" +
+        "<dt>Providers ready</dt><dd>" + esc(String(cloud.configured_count == null ? "?" : cloud.configured_count)) + " of " + esc(String(cloud.total_providers == null ? "?" : cloud.total_providers)) + "</dd>" +
+        "<dt>True 24/7</dt><dd>" + (cloud.true_24_7 ? "Yes" : "No — free tier only") + "</dd>";
+      $("cloudNote").textContent = cloud.true_24_7
+        ? "True 24/7 is on."
+        : "Free tier: no true 24/7 — free servers sleep after idle time and the first reply after sleep can take up to ~120 seconds. See Cloud for the full picture.";
+      return api("/api/v1/cloud/status");
+    }).then(function (c) {
+      if (c) loadQueueCount();
+    }).catch(function (err) { console.error(err); });
+  }
+  function registerServiceWorker() {
+    // Phase 3 PWA: the service worker (sw.js, served from /) caches
+    // the app shell so the dashboard opens offline. Registration is
+    // best-effort — a browser without service workers still runs the
+    // dashboard, it just has no offline cache.
+    if (!("serviceWorker" in navigator)) return;
+    navigator.serviceWorker.register("/sw.js").catch(function (err) {
+      console.error("Service worker registration failed:", err);
     });
   }
 
@@ -726,6 +801,7 @@
     loadPersonas();
     loadAgents();
     loadSystem();
+    loadCloudSummary();
     loadHistory();
     loadNotifCount();
   }
@@ -804,6 +880,429 @@
       }).catch(function (err) { drawerError(body, err); });
     });
   }
+  /* ---------- Phase 3 drawers: Cloud, Sync, Sessions, Account ---- */
+  /* Each screen calls a real /api/v1 endpoint (Phase 2 surface).
+     Nothing here is display-only: every button performs the action
+     it names and the lists reload afterwards. */
+  function phase3Note(body, text) {
+    var p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = text;
+    body.appendChild(p);
+    return p;
+  }
+  function phase3Status(body, text, isError) {
+    var p = document.createElement("p");
+    p.className = isError ? "form-error" : "muted";
+    p.setAttribute("role", "status");
+    p.textContent = text;
+    body.appendChild(p);
+    return p;
+  }
+
+  function openCloudStatus() {
+    openDrawer("Cloud status — free tier", function (body) {
+      var statusLine = document.createElement("p");
+      statusLine.className = "muted";
+      statusLine.textContent = "Loading cloud status…";
+      body.appendChild(statusLine);
+      api("/api/v1/cloud/status").then(function (c) {
+        if (!c) return;
+        statusLine.textContent = "";
+        var h = document.createElement("h3");
+        h.textContent = "Free tier — no true 24/7";
+        body.appendChild(h);
+        phase3Note(body, "True 24/7: NO. This runs on the free tier only (user decision 5). " +
+          "Free servers sleep after idle time and the first reply after sleep can take up to ~120 seconds. " +
+          "A paid server for true 24/7 needs the owner's explicit approval and budget — nothing paid is active here.");
+        if (c.sleep_wake_note) phase3Note(body, c.sleep_wake_note);
+        kvRow(body, "Providers configured", String(c.configured_count) + " of " + String(c.total_providers));
+        (c.providers || []).forEach(function (p) {
+          var card = document.createElement("div");
+          card.className = "int-card";
+          var title = document.createElement("h3");
+          title.textContent = p.label;
+          card.appendChild(title);
+          var badge = document.createElement("span");
+          badge.className = "int-status " + (p.configured ? "int-connected" : "int-needs-credentials");
+          badge.textContent = p.configured ? "configured" : "needs-credentials";
+          card.appendChild(badge);
+          var role = document.createElement("p");
+          role.className = "muted";
+          role.textContent = p.role + " — " + p.note;
+          card.appendChild(role);
+          var limit = document.createElement("p");
+          limit.className = "muted";
+          limit.textContent = "Free limit: " + p.free_limit;
+          card.appendChild(limit);
+          body.appendChild(card);
+        });
+        var wakeH = document.createElement("h3");
+        wakeH.textContent = "Wake check — measure one server wake";
+        body.appendChild(wakeH);
+        phase3Note(body, "Owner-only. Sends one read-only GET to the URL and measures how long the first response takes (capped at 120 seconds).");
+        var row = document.createElement("div");
+        row.className = "row";
+        var input = document.createElement("input");
+        input.type = "text";
+        input.placeholder = "https://unique-ai-n4p3.onrender.com";
+        input.setAttribute("aria-label", "Server URL to wake");
+        row.appendChild(input);
+        var btn = document.createElement("button");
+        btn.className = "btn btn-small btn-primary";
+        btn.type = "button";
+        btn.textContent = "Wake check";
+        row.appendChild(btn);
+        body.appendChild(row);
+        var result = phase3Status(body, "");
+        btn.addEventListener("click", function () {
+          var url = input.value.trim();
+          if (!url) { result.textContent = "Type a server URL first."; return; }
+          btn.disabled = true;
+          result.textContent = "Waking… (up to 120 seconds)";
+          api("/api/v1/cloud/wake?url=" + encodeURIComponent(url)).then(function (r) {
+            btn.disabled = false;
+            if (!r) return;
+            result.textContent = r.woke
+              ? "Awake — HTTP " + r.status_code + " in " + (r.elapsed_ms / 1000).toFixed(1) + " s (first response)."
+              : "Did not wake within the limit — " + (r.error || "no response") + ". The free server may be asleep or the URL unreachable.";
+          }).catch(function (err) {
+            btn.disabled = false;
+            result.textContent = "Wake check failed: " + err.message;
+          });
+        });
+      }).catch(function (err) { drawerError(body, err); });
+    });
+  }
+
+  function openSync() {
+    openDrawer("Sync — history, conflicts, queue", function (body) {
+      var statusLine = phase3Status(body, "Loading sync history…");
+      function reload() {
+        api("/api/v1/sync/changes?limit=50").then(function (changes) {
+          if (!changes) return;
+          statusLine.textContent = changes.length
+            ? changes.length + " change(s) in history (newest first). The losing version of every overwritten change is preserved and restorable."
+            : "No synced changes yet.";
+          var old = body.querySelector(".sync-history");
+          if (old) old.remove();
+          var wrap = document.createElement("div");
+          wrap.className = "sync-history";
+          changes.forEach(function (c) {
+            var card = document.createElement("div");
+            card.className = "int-card";
+            var title = document.createElement("h3");
+            title.textContent = c.entity_type + " / " + c.entity_id + " — v" + c.version;
+            card.appendChild(title);
+            var badge = document.createElement("span");
+            badge.className = "int-status " + (c.status === "conflicted" ? "int-error" : c.status === "resolved" ? "int-connected" : "int-not-connected");
+            badge.textContent = c.status;
+            card.appendChild(badge);
+            var meta = document.createElement("p");
+            meta.className = "muted";
+            meta.textContent = c.operation + (c.created_at ? " · " + c.created_at.slice(0, 19).replace("T", " ") : "") +
+              (c.origin_device_id ? " · from " + c.origin_device_id : "");
+            card.appendChild(meta);
+            var payload = document.createElement("pre");
+            payload.textContent = "current: " + JSON.stringify(c.payload) +
+              (c.loser_payload ? "\nlosing (preserved): " + JSON.stringify(c.loser_payload) : "");
+            card.appendChild(payload);
+            if (c.status === "conflicted") {
+              var row = document.createElement("div");
+              row.className = "row";
+              var sel = document.createElement("select");
+              [["keep_new", "Keep the new version"], ["keep_old", "Keep the old version"]].forEach(function (opt) {
+                var o = document.createElement("option");
+                o.value = opt[0]; o.textContent = opt[1];
+                sel.appendChild(o);
+              });
+              row.appendChild(sel);
+              var resolveBtn = document.createElement("button");
+              resolveBtn.className = "btn btn-small btn-primary";
+              resolveBtn.type = "button";
+              resolveBtn.textContent = "Resolve conflict";
+              resolveBtn.addEventListener("click", function () {
+                resolveBtn.disabled = true;
+                api("/api/v1/sync/conflicts/" + c.id + "/resolve", { method: "POST", body: { resolution: sel.value } })
+                  .then(function () { statusLine.textContent = "Conflict resolved (" + sel.value + ")."; reload(); })
+                  .catch(function (err) { statusLine.textContent = "Resolve failed: " + err.message; resolveBtn.disabled = false; });
+              });
+              row.appendChild(resolveBtn);
+              card.appendChild(row);
+            } else if (c.loser_payload) {
+              var restoreBtn = document.createElement("button");
+              restoreBtn.className = "btn btn-small";
+              restoreBtn.type = "button";
+              restoreBtn.textContent = "Restore the losing version";
+              restoreBtn.addEventListener("click", function () {
+                restoreBtn.disabled = true;
+                api("/api/v1/sync/restore/" + c.id, { method: "POST" })
+                  .then(function (r) {
+                    statusLine.textContent = "Restored the losing version — it is now the current version (see the new history row).";
+                    reload();
+                  })
+                  .catch(function (err) { statusLine.textContent = "Restore failed: " + err.message; restoreBtn.disabled = false; });
+              });
+              card.appendChild(restoreBtn);
+            }
+            wrap.appendChild(card);
+          });
+          body.appendChild(wrap);
+        }).catch(function (err) { drawerError(body, err); });
+        api("/api/v1/sync/queue").then(function (rows) {
+          if (!rows) return;
+          var old = body.querySelector(".sync-queue");
+          if (old) old.remove();
+          var qwrap = document.createElement("div");
+          qwrap.className = "sync-queue";
+          var qh = document.createElement("h3");
+          qh.textContent = "Offline queue — " + rows.filter(function (r) { return r.status === "pending"; }).length + " pending";
+          qwrap.appendChild(qh);
+          var ul = document.createElement("ul");
+          rows.slice(0, 20).forEach(function (r) {
+            var li = document.createElement("li");
+            li.textContent = r.entity_type + " / " + r.entity_id + " — " + r.status + (r.error ? " (" + r.error + ")" : "");
+            ul.appendChild(li);
+          });
+          qwrap.appendChild(ul);
+          var drainBtn = document.createElement("button");
+          drainBtn.className = "btn btn-small btn-primary";
+          drainBtn.type = "button";
+          drainBtn.textContent = "Drain queue now";
+          var drainMsg = document.createElement("p");
+          drainMsg.className = "muted";
+          drainBtn.addEventListener("click", function () {
+            drainBtn.disabled = true;
+            drainMsg.textContent = "Draining…";
+            api("/api/v1/sync/queue/drain", { method: "POST" }).then(function (r) {
+              drainBtn.disabled = false;
+              if (!r) return;
+              drainMsg.textContent = "Drained — applied: " + r.applied + ", conflicted: " + r.conflicted + ", failed: " + r.failed + ".";
+              state.queuedCount = 0;
+              updateOfflinePill();
+              reload();
+            }).catch(function (err) { drainBtn.disabled = false; drainMsg.textContent = "Drain failed: " + err.message; });
+          });
+          qwrap.appendChild(drainBtn);
+          qwrap.appendChild(drainMsg);
+          body.appendChild(qwrap);
+        }).catch(function () { /* queue is a bonus, not a failure */ });
+      }
+      var refreshBtn = document.createElement("button");
+      refreshBtn.className = "btn btn-small";
+      refreshBtn.type = "button";
+      refreshBtn.textContent = "Refresh";
+      refreshBtn.addEventListener("click", reload);
+      body.appendChild(refreshBtn);
+      reload();
+    });
+  }
+
+  function openSessionsDevices() {
+    openDrawer("Sessions & devices", function (body) {
+      var statusLine = phase3Status(body, "Loading sessions and devices…");
+      phase3Note(body, "One account, many devices (T-2). Revoking a session stops it immediately. Revoking a whole device stops ALL its sessions. Revoking the session you are using now signs you out.");
+      function reload() {
+        api("/api/v1/sessions").then(function (sessions) {
+          if (!sessions) return;
+          var old = body.querySelector(".sessions-list");
+          if (old) old.remove();
+          var wrap = document.createElement("div");
+          wrap.className = "sessions-list";
+          var h = document.createElement("h3");
+          h.textContent = "Sessions (" + sessions.filter(function (s) { return s.active; }).length + " active)";
+          wrap.appendChild(h);
+          if (!sessions.length) wrap.appendChild(document.createTextNode("No sessions."));
+          sessions.forEach(function (s) {
+            var card = document.createElement("div");
+            card.className = "int-card";
+            var title = document.createElement("h3");
+            title.textContent = s.device_name + " (" + s.device_id + ")";
+            card.appendChild(title);
+            var badge = document.createElement("span");
+            badge.className = "int-status " + (s.active ? "int-connected" : "int-not-connected");
+            badge.textContent = s.active ? "active" : "revoked/expired";
+            card.appendChild(badge);
+            var meta = document.createElement("p");
+            meta.className = "muted";
+            meta.textContent = "Created " + (s.created_at ? s.created_at.slice(0, 19).replace("T", " ") : "—") +
+              (s.last_seen_at ? " · last seen " + s.last_seen_at.slice(0, 19).replace("T", " ") : "") +
+              (s.ip_address ? " · " + s.ip_address : "");
+            card.appendChild(meta);
+            if (s.active) {
+              var btn = document.createElement("button");
+              btn.className = "btn btn-small btn-danger";
+              btn.type = "button";
+              btn.textContent = "Revoke this session";
+              btn.addEventListener("click", function () {
+                if (!window.confirm("Revoke this session? It stops working immediately.")) return;
+                btn.disabled = true;
+                api("/api/v1/sessions/" + s.id, { method: "DELETE" }).then(function () {
+                  statusLine.textContent = "Session revoked.";
+                  reload(); // a 401 here means you revoked your own session — api() signs you out
+                }).catch(function (err) { statusLine.textContent = "Revoke failed: " + err.message; btn.disabled = false; });
+              });
+              card.appendChild(btn);
+            }
+            wrap.appendChild(card);
+          });
+          body.appendChild(wrap);
+        }).catch(function (err) { drawerError(body, err); });
+        api("/api/v1/devices").then(function (devices) {
+          if (!devices) return;
+          var old = body.querySelector(".devices-list");
+          if (old) old.remove();
+          var wrap = document.createElement("div");
+          wrap.className = "devices-list";
+          var h = document.createElement("h3");
+          h.textContent = "Devices (" + devices.length + ")";
+          wrap.appendChild(h);
+          devices.forEach(function (d) {
+            var card = document.createElement("div");
+            card.className = "int-card";
+            var title = document.createElement("h3");
+            title.textContent = d.device_name + " (" + d.device_id + ")";
+            card.appendChild(title);
+            var meta = document.createElement("p");
+            meta.className = "muted";
+            meta.textContent = d.active_session_count + " active session(s), " + d.session_count + " total" +
+              (d.last_seen_at ? " · last seen " + d.last_seen_at.slice(0, 19).replace("T", " ") : "");
+            card.appendChild(meta);
+            if (d.active_session_count > 0) {
+              var btn = document.createElement("button");
+              btn.className = "btn btn-small btn-danger";
+              btn.type = "button";
+              btn.textContent = "Revoke this device";
+              btn.addEventListener("click", function () {
+                if (!window.confirm("Revoke ALL sessions on " + d.device_name + "? Every sign-in on that device stops working.")) return;
+                btn.disabled = true;
+                api("/api/v1/devices/" + encodeURIComponent(d.device_id), { method: "DELETE" }).then(function (r) {
+                  statusLine.textContent = "Device revoked — " + (r ? r.sessions_revoked : 0) + " session(s) stopped.";
+                  reload();
+                }).catch(function (err) { statusLine.textContent = "Revoke failed: " + err.message; btn.disabled = false; });
+              });
+              card.appendChild(btn);
+            }
+            wrap.appendChild(card);
+          });
+          body.appendChild(wrap);
+        }).catch(function (err) { drawerError(body, err); });
+      }
+      reload();
+    });
+  }
+
+  function openAccount() {
+    openDrawer("Account", function (body) {
+      var statusLine = phase3Status(body, "Loading account status…");
+      phase3Note(body, "Deleting your account removes your memories, conversations, preferences, projects, tasks, sessions and permissions. " +
+        "Kept afterwards: only the anonymised record that a deletion happened and the security audit trail (no personal data). " +
+        "Backup files you already downloaded are not touched — delete those yourself.");
+      function reload() {
+        api("/api/v1/account/delete/status").then(function (res) {
+          if (!res) return;
+          body.querySelectorAll(".account-flow").forEach(function (el) { el.remove(); });
+          var wrap = document.createElement("div");
+          wrap.className = "account-flow";
+          var pending = res.pending;
+          if (!pending) {
+            statusLine.textContent = "No deletion requested. Your account is active.";
+            var h = document.createElement("h3");
+            h.textContent = "Delete my account — step 1 of 2 (request)";
+            wrap.appendChild(h);
+            phase3Note(wrap, "Step 1 verifies your identity with your password. Nothing is deleted yet — you can cancel any time before step 2.");
+            var pw = document.createElement("input");
+            pw.type = "password";
+            pw.placeholder = "Your password";
+            pw.setAttribute("aria-label", "Your password");
+            pw.autocomplete = "current-password";
+            wrap.appendChild(pw);
+            var reason = document.createElement("input");
+            reason.type = "text";
+            reason.placeholder = "Reason (optional)";
+            reason.setAttribute("aria-label", "Reason for deletion (optional)");
+            wrap.appendChild(reason);
+            var msg = phase3Status(wrap, "");
+            var btn = document.createElement("button");
+            btn.className = "btn btn-danger";
+            btn.type = "button";
+            btn.textContent = "Request account deletion";
+            btn.addEventListener("click", function () {
+              if (!pw.value) { msg.textContent = "Type your password first."; return; }
+              btn.disabled = true;
+              msg.textContent = "Checking your password…";
+              api("/api/v1/account/delete/request", { method: "POST", noAuthRedirect: true, body: { password: pw.value, reason: reason.value.trim() } })
+                .then(function (r) {
+                  if (!r) return;
+                  msg.textContent = "Request recorded. Now confirm in step 2 — or cancel below.";
+                  reload();
+                })
+                .catch(function (err) {
+                  btn.disabled = false;
+                  msg.textContent = "Wrong password — nothing was deleted. Try again.";
+                });
+            });
+            wrap.appendChild(btn);
+          } else {
+            statusLine.textContent = "Deletion requested" + (pending.requested_at ? " on " + pending.requested_at.slice(0, 19).replace("T", " ") : "") + ". Nothing is deleted yet — confirm below, or cancel.";
+            var h = document.createElement("h3");
+            h.textContent = "Delete my account — step 2 of 2 (confirm)";
+            wrap.appendChild(h);
+            phase3Note(wrap, "This is the final step. Your password is checked AGAIN, and you must tick the confirmation box. After this, your account and personal data are gone and you are signed out.");
+            var pw = document.createElement("input");
+            pw.type = "password";
+            pw.placeholder = "Your password (again)";
+            pw.setAttribute("aria-label", "Your password again");
+            pw.autocomplete = "current-password";
+            wrap.appendChild(pw);
+            var checkRow = document.createElement("label");
+            var check = document.createElement("input");
+            check.type = "checkbox";
+            checkRow.appendChild(check);
+            checkRow.appendChild(document.createTextNode(" I understand — delete my account and all my personal data permanently."));
+            wrap.appendChild(checkRow);
+            var msg = phase3Status(wrap, "");
+            var confirmBtn = document.createElement("button");
+            confirmBtn.className = "btn btn-danger";
+            confirmBtn.type = "button";
+            confirmBtn.textContent = "Delete my account permanently";
+            confirmBtn.addEventListener("click", function () {
+              if (!pw.value) { msg.textContent = "Type your password first."; return; }
+              if (!check.checked) { msg.textContent = "Tick the confirmation box to approve the deletion."; return; }
+              if (!window.confirm("Really delete your account and all personal data? This cannot be undone.")) return;
+              confirmBtn.disabled = true;
+              msg.textContent = "Deleting…";
+              api("/api/v1/account/delete/confirm", { method: "POST", noAuthRedirect: true, body: { password: pw.value, confirm: true } })
+                .then(function (r) {
+                  if (!r) return;
+                  showLogin("Your account was deleted. You are signed out.");
+                })
+                .catch(function (err) {
+                  confirmBtn.disabled = false;
+                  msg.textContent = "Wrong password — nothing was deleted. Try again.";
+                });
+            });
+            wrap.appendChild(confirmBtn);
+            var cancelBtn = document.createElement("button");
+            cancelBtn.className = "btn";
+            cancelBtn.type = "button";
+            cancelBtn.textContent = "Cancel the deletion request";
+            cancelBtn.addEventListener("click", function () {
+              cancelBtn.disabled = true;
+              api("/api/v1/account/delete/cancel", { method: "POST" }).then(function () {
+                statusLine.textContent = "Deletion request cancelled — your account is safe.";
+                reload();
+              }).catch(function (err) { cancelBtn.disabled = false; statusLine.textContent = "Cancel failed: " + err.message; });
+            });
+            wrap.appendChild(cancelBtn);
+          }
+          body.appendChild(wrap);
+        }).catch(function (err) { drawerError(body, err); });
+      }
+      reload();
+    });
+  }
+
   function openVoiceSettings() {
     openDrawer("Voice settings", function (body) {
       var statusLine = document.createElement("p");
@@ -885,6 +1384,10 @@
         note.className = "muted";
         note.textContent = "Speed and volume are saved per persona. The microphone itself lives under “Start talking” in the left panel — the browser asks for permission there, and the state is shown honestly (granted / denied / no device).";
         body.appendChild(note);
+        var wakeNote = document.createElement("p");
+        wakeNote.className = "muted";
+        wakeNote.textContent = "Not yet built — comes in Phase 7: the “Hey Unique” wake word (always-on listening, fixed for both assistants) and live alarm behaviour. Voice chat above works now; wake-word detection does not exist yet.";
+        body.appendChild(wakeNote);
       }).catch(function (err) { drawerError(body, err); });
     });
   }
@@ -916,6 +1419,23 @@
           ul.appendChild(li);
         });
         body.appendChild(ul);
+        var notYetH = document.createElement("h3");
+        notYetH.textContent = "Not yet built — honest list";
+        body.appendChild(notYetH);
+        var notYet = document.createElement("ul");
+        [
+          "Four studios (Document, Media, Islamic, Game) + Study Studio content features — comes in Phase 8.",
+          "Alarm and schedule live behaviour — comes in Phase 7.",
+          "Wake word “Hey Unique” — comes in Phase 7.",
+          "Agent task execution with the Central Agent Controller — comes in Phase 5.",
+          "Integration actions beyond drafts (Phase 9) — the Integrations panel honestly shows needs-credentials until then.",
+          "Per-person encrypted API-key store — open Phase 9 decision; keys are environment-only today.",
+        ].forEach(function (text) {
+          var li = document.createElement("li");
+          li.textContent = text;
+          notYet.appendChild(li);
+        });
+        body.appendChild(notYet);
         var btn = document.createElement("button");
         btn.className = "btn";
         btn.type = "button";
@@ -1521,6 +2041,10 @@
           row.appendChild(shotBtn);
           row.appendChild(closeBtn);
           body.appendChild(row);
+          var phaseNote = document.createElement("p");
+          phaseNote.className = "muted";
+          phaseNote.textContent = "Not yet built — comes in Phase 5: full multi-agent task execution with the Central Agent Controller (task routing, handoffs, progress). Task assignment here uses the Plan 1 task engine.";
+          body.appendChild(phaseNote);
         }).catch(function (err) { drawerError(body, err); });
       }
       reload();
@@ -1659,6 +2183,10 @@
   });
   $("voiceStopBtn").addEventListener("click", voiceInterrupt);
   $("profileBtn").addEventListener("click", openProfile);
+  $("cloudBtn").addEventListener("click", openCloudStatus);
+  $("syncBtn").addEventListener("click", openSync);
+  $("sessionsBtn").addEventListener("click", openSessionsDevices);
+  $("accountBtn").addEventListener("click", openAccount);
   $("notificationsBtn").addEventListener("click", openNotifications);
   $("securityBtn").addEventListener("click", openSecurity);
   $("lockBannerUnlockBtn").addEventListener("click", function () {
@@ -1697,6 +2225,10 @@
   });
 
   /* ---------- boot ---------- */
+  registerServiceWorker();
+  window.addEventListener("online", function () { state.online = true; state.apiReachable = true; updateOfflinePill(); pollHealth(); loadQueueCount(); });
+  window.addEventListener("offline", function () { state.online = false; updateOfflinePill(); });
+  updateOfflinePill();
   if (state.token) {
     showApp();
     addChatMessage("system", "Welcome back. Ask anything, or click an agent below to open its live workspace.");
