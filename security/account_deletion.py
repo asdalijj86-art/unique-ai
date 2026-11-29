@@ -181,7 +181,12 @@ def confirm_deletion(db: SASession, user: User, password: str, confirm: bool) ->
     username = user.username
     deleted = {}
     # Personal data — all of it goes. Counts are taken first so the
-    # summary is honest about what was removed.
+    # summary is honest about what was removed. Deletion is ORM-level
+    # (``db.delete(user)``), NOT bulk ``query.delete()``: only the ORM
+    # follows the cascades (conversations → their messages, the
+    # user's tasks, sync history, …). A bulk delete would orphan
+    # child rows, because SQLite does not enforce ON DELETE CASCADE
+    # unless foreign-key pragmas are on.
     for model, label in (
         (Memory, "memories"),
         (Conversation, "conversations"),
@@ -193,28 +198,28 @@ def confirm_deletion(db: SASession, user: User, password: str, confirm: bool) ->
         (AgentPermission, "agent_permissions"),
         (WebAuthnCredential, "webauthn_credentials"),
     ):
-        count = db.query(model).filter(model.user_id == user_id).count()
-        db.query(model).filter(model.user_id == user_id).delete(synchronize_session=False)
-        deleted[label] = count
+        deleted[label] = db.query(model).filter(model.user_id == user_id).count()
     # Sync history + queue belong to the user and go too.
     from database.models import SyncChange, SyncQueue
 
     for model, label in ((SyncChange, "sync_changes"), (SyncQueue, "sync_queue")):
-        count = db.query(model).filter(model.user_id == user_id).count()
-        db.query(model).filter(model.user_id == user_id).delete(synchronize_session=False)
-        deleted[label] = count
+        deleted[label] = db.query(model).filter(model.user_id == user_id).count()
     # The audit trail is RETAINED but anonymised (user_id → NULL).
     audit_kept = (
         db.query(AuditLog).filter(AuditLog.user_id == user_id).update(
             {"user_id": None}, synchronize_session=False
         )
     )
-    # The user row itself goes last.
-    db.query(User).filter(User.id == user_id).delete(synchronize_session=False)
+    # Detach the request row FIRST (it is kept, anonymised — see below),
+    # then delete the user; the ORM cascades remove everything counted
+    # above, including conversation messages.
+    row.user_id = None
+    db.flush()
+    db.delete(user)
+    db.flush()
     deleted["users"] = 1
     # The request row is KEPT, anonymised: the record that a deletion
     # happened, without the name.
-    row.user_id = None
     row.status = "completed"
     row.completed_at = datetime.now(timezone.utc)
     retained = [

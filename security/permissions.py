@@ -38,7 +38,6 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session as SASession
 
-from agents.roster import AGENT_NAMES, is_valid_agent
 from database.models import AgentPermission
 from security.audit import write_audit_log
 
@@ -93,6 +92,13 @@ class PermissionValidationError(PermissionError):
 
 def validate_agent(agent_name: str) -> str:
     """Normalised agent name, or raises PermissionValidationError."""
+    # Local import: a top-level ``from agents.roster import …`` would
+    # run ``agents/__init__.py`` (which imports ``agents.service``,
+    # which imports this module) — a circular import that breaks any
+    # standalone import of ``security.backup`` (e.g. the backup CLI).
+    # By call time both packages are fully loaded.
+    from agents.roster import AGENT_NAMES, is_valid_agent
+
     name = (agent_name or "").strip().upper()
     if not is_valid_agent(name):
         raise PermissionValidationError(
@@ -123,6 +129,10 @@ def permission_for_capability(capability: str) -> str:
 def get_permissions(db: SASession, user_id: int) -> dict[str, dict[str, bool]]:
     """All seven agents × all permissions, with the default (granted)
     filled in for every permission that has no stored row."""
+    # Local import — see validate_agent: avoids the circular import
+    # through ``agents/__init__.py`` → ``agents.service``.
+    from agents.roster import AGENT_NAMES
+
     out = {agent: {perm: True for perm in PERMISSIONS} for agent in AGENT_NAMES}
     rows = (
         db.query(AgentPermission)
