@@ -66,9 +66,9 @@ def test_voice_configs_present_distinct_and_honest():
     # Distinct voices — the two personas must not sound the same.
     assert UNIQUE.voice.voice_id != UNICA.voice.voice_id
     assert UNIQUE.voice.fallback_voice_id != UNICA.voice.fallback_voice_id
-    # Honest status: config only — the TTS/STT wiring is Phase 11.
+    # Honest status: Phase 11 wired the voice pipeline to these configs.
     for voice in (UNIQUE.voice, UNICA.voice):
-        assert voice.status == "defined-not-wired"
+        assert voice.status == "wired"
         assert voice.implemented_in_phase == 11
         assert voice.provider and voice.voice_id
         assert voice.fallback_provider and voice.fallback_voice_id

@@ -49,9 +49,16 @@ for the full justification.
   markers, selected-city info. Tiles and geocoding need internet; with
   no connection the panel says so plainly instead of faking a map.
   See `documentation/map.md`.
-- There is no voice-conversation button: streaming voice is Phase 11.
-  The voice-settings panel shows the real configured voice per persona
-  (from `GET /api/personas`) and says so plainly.
+- The LEFT panel has a real voice-conversation panel (Phase 11):
+  “Start talking” opens the microphone (`getUserMedia`, 16 kHz PCM
+  over `/ws/voice`), the state line shows idle / listening /
+  speaking / reconnecting, the transcript line shows the live
+  transcript, and “Stop speaking” interrupts the reply (barge-in).
+  The voice-settings drawer shows the real provider status from
+  `GET /api/voice/status` with working speed/volume/pitch sliders
+  per persona and a test-voice button. See `documentation/voice.md`.
+  Microphone capture and hearing audio are UNTESTED in this VM (no
+  mic/speakers); the socket flow is proven with pre-recorded audio.
 
 ## Run it
 

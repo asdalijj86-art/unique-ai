@@ -59,10 +59,23 @@ All workspace endpoints are owner-only. Unknown agent → 404, bad
 input → 400, no token → 401, non-owner → 403, browser failure → 502.
 A login/CAPTCHA page is reported as login_required /
 challenge_detected — never bypassed.
+Phase 11 (voice conversation system, plan §10) adds:
+- GET  /api/voice/status — TTS/STT/VAD providers + per-persona voices
+  and live settings (owner-only)
+- POST /api/voice/settings — speed / volume / pitch per persona,
+  persisted as preference rows (owner-only)
+- POST /api/voice/synthesize — text → streamed audio (owner-only;
+  provider + media type in response headers)
+- WS   /ws/voice — mic audio in (16 kHz PCM16), transcript + reply
+  audio out, barge-in interruption, reconnectable (owner token in
+  the ``?token=`` query parameter — browsers cannot set headers on
+  a WebSocket handshake)
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import shutil
 import sys
@@ -71,8 +84,8 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
-from fastapi.responses import FileResponse, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session as SASession
 
@@ -126,6 +139,8 @@ from browser.manager import (
     WorkspaceManager,
     WorkspaceValidationError,
 )
+from voice.errors import TTSError, VoiceProviderUnavailable
+from voice.service import VoiceService
 
 
 class RegisterRequest(BaseModel):
@@ -197,6 +212,35 @@ class SwitchPersonaResponse(BaseModel):
     active_persona: str
     display_name: str
     previous_persona: str
+
+
+class VoiceSynthesizeRequest(BaseModel):
+    # Validated manually (not with min_length) so bad input is a 400,
+    # not a 422 — the voice API promises 400 for bad input.
+    text: str = Field(default="")
+    persona: str | None = Field(default=None, max_length=16)
+    rate: float | None = None
+    volume: float | None = None
+    pitch: float | None = None
+
+
+class VoiceSettingsRequest(BaseModel):
+    persona: str = Field(default="", max_length=16)
+    rate: float | None = None
+    volume: float | None = None
+    pitch: float | None = None
+
+
+class VoiceSettingsResponse(BaseModel):
+    persona: str
+    display_name: str
+    voice_id: str
+    provider: str
+    fallback_provider: str
+    fallback_voice_id: str
+    rate: float
+    volume: float
+    pitch: float
 
 
 class BrainSubtaskResponse(BaseModel):
@@ -669,12 +713,159 @@ def _memory_error_to_http(exc: Exception) -> HTTPException:
     return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
+def _run_brain_chat_turn(
+    db: SASession,
+    user: User,
+    settings: Settings,
+    message: str,
+    persona: str,
+    conversation_id: int | None = None,
+) -> BrainChatResponse:
+    """One Core Brain turn: recall memory, ask the provider, persist
+    both messages + one agent-task row per plan step (Phases 3+5).
+
+    Shared by ``POST /api/brain/chat`` and the Phase 11 voice
+    WebSocket, so a spoken turn is remembered exactly like a typed
+    one. Raises HTTPException (404 unknown conversation, 502 brain
+    failure) — the caller maps it to its own transport.
+    """
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # Resolve the conversation FIRST so a bad conversation_id fails
+    # before the brain does any work.
+    if conversation_id is not None:
+        conversation = (
+            db.query(Conversation)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user.id,
+            )
+            .first()
+        )
+        if conversation is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Conversation not found.",
+            )
+    else:
+        conversation = Conversation(
+            user_id=user.id,
+            persona=persona,
+            title=message.strip()[:60] or "Conversation",
+        )
+        db.add(conversation)
+        db.flush()
+    try:
+        brain = CoreBrain(
+            providers=provider_chain(settings),
+            settings=settings,
+            documents_base_dir=repo_root,
+        )
+        # Phase 5 (plan §9): recall relevant long-term memory + the
+        # recent turns of this conversation, and pass both into the
+        # provider call. The mock provider echoes recalled context in
+        # its answer, proving the recall reached the model.
+        memory_service = MemoryService(db, user.id)
+        recalled_rows = memory_service.recall_long_term(
+            message, persona=persona, limit=5
+        )
+        recent_messages = memory_service.recent_context(conversation.id, turns=6)
+        memory_context = "\n".join(
+            f"- [{row.kind}] {(row.title + ': ') if row.title else ''}{row.content}"
+            for row in recalled_rows
+        )
+        result = brain.chat(
+            message,
+            persona=persona,
+            is_owner=user.is_owner,
+            memory_context=memory_context,
+            recalled_memories=[
+                {
+                    "id": row.id,
+                    "persona": row.persona,
+                    "kind": row.kind,
+                    "title": row.title,
+                    "content": row.content,
+                    "project_id": row.project_id,
+                    "created_at": _iso(row.created_at),
+                    "updated_at": _iso(row.updated_at),
+                }
+                for row in recalled_rows
+            ],
+            recent_context=[
+                {"role": m.role, "content": m.content} for m in recent_messages
+            ],
+        )
+    except BrainError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+        ) from exc
+
+    # Persist both messages + one agent-task row per plan step
+    # (Phase 2 models, plan §9).
+    db.add(
+        ConversationMessage(
+            conversation_id=conversation.id, role="user", content=message
+        )
+    )
+    db.add(
+        ConversationMessage(
+            conversation_id=conversation.id, role="assistant", content=result.answer
+        )
+    )
+    subtasks: list[BrainSubtaskResponse] = []
+    for step in result.plan.steps:
+        task = AgentTask(
+            user_id=user.id,
+            agent_name=step.agent,
+            title=step.title[:256],
+            status="done",
+            payload=f"intent={result.intent}; tool={step.tool or ''}",
+            result=(step.outcome or "")[:2000],
+        )
+        db.add(task)
+        db.flush()
+        subtasks.append(
+            BrainSubtaskResponse(
+                id=task.id, agent_name=task.agent_name, title=task.title, status=task.status
+            )
+        )
+    db.commit()
+    return BrainChatResponse(
+        conversation_id=conversation.id,
+        answer=result.answer,
+        intent=result.intent,
+        provider=result.provider,
+        persona=persona,
+        plan=result.plan.as_dict(),
+        subtasks=subtasks,
+        tools_used=result.tools_used,
+        recalled_memories=[
+            MemoryResponse(
+                id=entry["id"],
+                persona=entry["persona"],
+                kind=entry["kind"],
+                title=entry["title"],
+                content=entry["content"],
+                project_id=entry.get("project_id"),
+                created_at=entry.get("created_at"),
+                updated_at=entry.get("updated_at"),
+            )
+            for entry in result.recalled_memories
+        ],
+        recent_turns=result.recent_turns,
+    )
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     # Phase 8 (plan §5): one workspace manager per app instance. It
     # starts no browser until first use (lazy), and its profiles live
     # under settings.workspace_dir — outside the repo, never committed.
     workspace_manager = WorkspaceManager(base_dir=settings.workspace_dir)
+    # Phase 11 (plan §10): the voice service is stateless — settings
+    # live in the preferences table and are read per request.
+    voice_service = VoiceService()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -1372,132 +1563,310 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
         else:
             persona = get_active_persona(db, user.id)
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        # Resolve the conversation FIRST so a bad conversation_id fails
-        # before the brain does any work.
-        if req.conversation_id is not None:
-            conversation = (
-                db.query(Conversation)
-                .filter(
-                    Conversation.id == req.conversation_id,
-                    Conversation.user_id == user.id,
-                )
-                .first()
+        # One brain turn — memory recall, provider call, persistence —
+        # shared with the Phase 11 voice WebSocket (see _run_brain_chat_turn).
+        return _run_brain_chat_turn(
+            db, user, settings, req.message, persona,
+            conversation_id=req.conversation_id,
+        )
+
+    # --- Voice conversation system (Phase 11, plan §10) ---------------
+    # TTS: Edge TTS primary, Gemini fallback (honestly unconfigured
+    # without a key), Piper local fallback (the voice that actually
+    # speaks in this VM — Edge's WebSocket handshake is refused here).
+    # STT: local faster-whisper. VAD: energy-based. The WebSocket
+    # carries 16 kHz mono PCM16 from the browser mic and streams
+    # transcript + reply audio back. See documentation/voice.md.
+
+    def _voice_prefs(db: SASession, user_id: int) -> dict[str, str]:
+        """Stored voice preference rows for one user."""
+        return {
+            row.key: row.value
+            for row in MemoryService(db, user_id).list_preferences()
+            if row.key.startswith("voice.")
+        }
+
+    def _voice_settings_response(persona: str, prefs: dict[str, str]) -> VoiceSettingsResponse:
+        definition = get_persona(persona)
+        voice = definition.voice
+        assert voice is not None
+        current = voice_service.get_settings(persona, prefs)
+        return VoiceSettingsResponse(
+            persona=definition.name,
+            display_name=definition.display_name,
+            voice_id=voice.voice_id,
+            provider=voice.provider,
+            fallback_provider=voice.fallback_provider,
+            fallback_voice_id=voice.fallback_voice_id,
+            rate=current.rate,
+            volume=current.volume,
+            pitch=current.pitch,
+        )
+
+    @app.get("/api/voice/status")
+    def voice_status_route(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return voice_service.status(_voice_prefs(db, user.id))
+
+    @app.post("/api/voice/settings", response_model=VoiceSettingsResponse)
+    def set_voice_settings_route(
+        req: VoiceSettingsRequest,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        persona = (req.persona or "").strip().lower()
+        if not is_valid_persona(persona):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="persona must be 'unique' or 'unica'.",
             )
-            if conversation is None:
+        if req.rate is None and req.volume is None and req.pitch is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide at least one of 'rate', 'volume' or 'pitch'.",
+            )
+        prefs = _voice_prefs(db, user.id)
+        try:
+            updated = voice_service.update_settings(
+                persona, prefs, rate=req.rate, volume=req.volume, pitch=req.pitch
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        memory_service = MemoryService(db, user.id)
+        for key, value in updated.to_prefs().items():
+            memory_service.set_preference(key, value)
+        return _voice_settings_response(persona, _voice_prefs(db, user.id))
+
+    @app.post("/api/voice/synthesize")
+    async def synthesize_voice_route(
+        req: VoiceSynthesizeRequest,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        text = (req.text or "").strip()
+        if not text:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Text must not be empty.",
+            )
+        if len(text) > 5000:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Text must be at most 5000 characters.",
+            )
+        if req.persona is not None:
+            persona = req.persona.strip().lower()
+            if not is_valid_persona(persona):
                 raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Conversation not found.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="persona must be 'unique' or 'unica'.",
                 )
         else:
-            conversation = Conversation(
-                user_id=user.id,
-                persona=persona,
-                title=req.message.strip()[:60] or "Conversation",
-            )
-            db.add(conversation)
-            db.flush()
+            persona = get_active_persona(db, user.id)
+        prefs = _voice_prefs(db, user.id)
         try:
-            brain = CoreBrain(
-                providers=provider_chain(settings),
-                settings=settings,
-                documents_base_dir=repo_root,
+            settings = voice_service.update_settings(
+                persona, prefs, rate=req.rate, volume=req.volume, pitch=req.pitch
             )
-            # Phase 5 (plan §9): recall relevant long-term memory + the
-            # recent turns of this conversation, and pass both into the
-            # provider call. The mock provider echoes recalled context in
-            # its answer, proving the recall reached the model.
-            memory_service = MemoryService(db, user.id)
-            recalled_rows = memory_service.recall_long_term(
-                req.message, persona=persona, limit=5
-            )
-            recent_messages = memory_service.recent_context(conversation.id, turns=6)
-            memory_context = "\n".join(
-                f"- [{row.kind}] {(row.title + ': ') if row.title else ''}{row.content}"
-                for row in recalled_rows
-            )
-            result = brain.chat(
-                req.message,
-                persona=persona,
-                is_owner=user.is_owner,
-                memory_context=memory_context,
-                recalled_memories=[
-                    {
-                        "id": row.id,
-                        "persona": row.persona,
-                        "kind": row.kind,
-                        "title": row.title,
-                        "content": row.content,
-                        "project_id": row.project_id,
-                        "created_at": _iso(row.created_at),
-                        "updated_at": _iso(row.updated_at),
-                    }
-                    for row in recalled_rows
-                ],
-                recent_context=[
-                    {"role": m.role, "content": m.content} for m in recent_messages
-                ],
-            )
-        except BrainError as exc:
-            db.rollback()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        # Pull the FIRST chunk before answering: if every provider
+        # fails, the client gets a real 502 naming the providers
+        # instead of a 200 with an empty body.
+        generator = voice_service.synthesize(settings, text)
+        try:
+            provider, media_type, first_chunk = await generator.__anext__()
+        except StopAsyncIteration:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Synthesis returned no audio.",
+            ) from None
+        except (TTSError, VoiceProviderUnavailable) as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
             ) from exc
 
-        # Persist both messages + one agent-task row per plan step
-        # (Phase 2 models, plan §9).
-        db.add(
-            ConversationMessage(
-                conversation_id=conversation.id, role="user", content=req.message
-            )
+        async def _stream():
+            yield first_chunk
+            async for _provider, _media_type, chunk in generator:
+                yield chunk
+
+        return StreamingResponse(
+            _stream(),
+            media_type=media_type,
+            headers={
+                "X-Voice-Provider": provider,
+                "X-Voice-Persona": persona,
+            },
         )
-        db.add(
-            ConversationMessage(
-                conversation_id=conversation.id, role="assistant", content=result.answer
-            )
-        )
-        subtasks: list[BrainSubtaskResponse] = []
-        for step in result.plan.steps:
-            task = AgentTask(
-                user_id=user.id,
-                agent_name=step.agent,
-                title=step.title[:256],
-                status="done",
-                payload=f"intent={result.intent}; tool={step.tool or ''}",
-                result=(step.outcome or "")[:2000],
-            )
-            db.add(task)
-            db.flush()
-            subtasks.append(
-                BrainSubtaskResponse(
-                    id=task.id, agent_name=task.agent_name, title=task.title, status=task.status
+
+    @app.websocket("/ws/voice")
+    async def voice_websocket(
+        websocket: WebSocket,
+        db: SASession = Depends(get_db),
+    ):
+        # Browsers cannot set headers on a WebSocket handshake, so the
+        # owner token travels in ?token=. The socket is accepted ONLY
+        # after authentication (4401 unknown/expired token, 4403
+        # non-owner) — an unauthenticated client never reaches the
+        # conversation loop.
+        token = websocket.query_params.get("token", "")
+        user = get_user_from_token(db, token) if token else None
+        if user is None:
+            await websocket.close(code=4401)
+            return
+        if not user.is_owner:
+            await websocket.close(code=4403)
+            return
+        await websocket.accept()
+
+        prefs = _voice_prefs(db, user.id)
+        active_persona = get_active_persona(db, user.id)
+        # One conversation for the whole voice call — every spoken
+        # turn appends to the same conversation row, exactly like a
+        # typed chat (a new row per turn would fragment the history).
+        voice_conversation_id: int | None = None
+
+        async def _answer(text: str, persona_name: str) -> str:
+            """One brain turn for a spoken utterance.
+
+            Runs in a worker thread (the Core Brain is blocking) with
+            the handler's own session, which the event loop does not
+            touch while the thread runs — so the turn is persisted
+            exactly like a typed chat turn. A brain failure is spoken
+            as an honest apology, never as a fabricated answer.
+            """
+            nonlocal voice_conversation_id
+            try:
+                result = await asyncio.to_thread(
+                    _run_brain_chat_turn,
+                    db,
+                    user,
+                    settings,
+                    text,
+                    persona_name,
+                    voice_conversation_id,
                 )
-            )
-        db.commit()
-        return BrainChatResponse(
-            conversation_id=conversation.id,
-            answer=result.answer,
-            intent=result.intent,
-            provider=result.provider,
-            persona=persona,
-            plan=result.plan.as_dict(),
-            subtasks=subtasks,
-            tools_used=result.tools_used,
-            recalled_memories=[
-                MemoryResponse(
-                    id=entry["id"],
-                    persona=entry["persona"],
-                    kind=entry["kind"],
-                    title=entry["title"],
-                    content=entry["content"],
-                    project_id=entry.get("project_id"),
-                    created_at=entry.get("created_at"),
-                    updated_at=entry.get("updated_at"),
-                )
-                for entry in result.recalled_memories
-            ],
-            recent_turns=result.recent_turns,
+                voice_conversation_id = result.conversation_id
+                return result.answer
+            except HTTPException:
+                return "Sorry, I could not answer that right now."
+
+        session = voice_service.new_session(
+            active_persona, prefs, answer=_answer
         )
+
+        async def _drain_audio():
+            """Forward spoken-audio chunks to the browser as they arrive."""
+            speaking_format: str | None = None
+            while True:
+                media_type, chunk = await session.audio_queue.get()
+                if chunk is None:
+                    speaking_format = None
+                    await websocket.send_json(
+                        {
+                            "type": "audio_end",
+                            "provider": session.speak_provider,
+                            "media_type": media_type,
+                        }
+                    )
+                    if session.last_error:
+                        await websocket.send_json(
+                            {"type": "error", "detail": session.last_error}
+                        )
+                        session.last_error = None
+                    await websocket.send_json(
+                        {"type": "state", "state": session.state}
+                    )
+                    continue
+                if speaking_format != media_type:
+                    speaking_format = media_type
+                    await websocket.send_json(
+                        {
+                            "type": "audio_start",
+                            "provider": session.speak_provider,
+                            "media_type": media_type,
+                        }
+                    )
+                await websocket.send_bytes(chunk)
+
+        drain_task = asyncio.create_task(_drain_audio())
+        try:
+            await websocket.send_json(session.start_listening())
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    break
+                if message.get("bytes") is not None:
+                    for event in await session.feed_audio(message["bytes"]):
+                        await websocket.send_json(event)
+                    continue
+                text = message.get("text")
+                if text is None:
+                    continue
+                try:
+                    data = json.loads(text)
+                except ValueError:
+                    await websocket.send_json(
+                        {"type": "error", "detail": "Message must be JSON."}
+                    )
+                    continue
+                if not isinstance(data, dict):
+                    await websocket.send_json(
+                        {"type": "error", "detail": "Message must be a JSON object."}
+                    )
+                    continue
+                kind = data.get("type")
+                if kind == "interrupt":
+                    if await session.interrupt():
+                        await websocket.send_json({"type": "interrupted"})
+                        await websocket.send_json(
+                            {"type": "state", "state": "listening"}
+                        )
+                elif kind == "start":
+                    requested = (data.get("persona") or "").strip().lower()
+                    if requested and is_valid_persona(requested):
+                        await session.stop()
+                        # The drain task is parked on the old session's
+                        # queue — restart it for the new session.
+                        drain_task.cancel()
+                        await asyncio.gather(drain_task, return_exceptions=True)
+                        session = voice_service.new_session(
+                            requested, _voice_prefs(db, user.id), answer=_answer
+                        )
+                        drain_task = asyncio.create_task(_drain_audio())
+                        await websocket.send_json(session.start_listening())
+                    else:
+                        await websocket.send_json(
+                            {
+                                "type": "error",
+                                "detail": "persona must be 'unique' or 'unica'.",
+                            }
+                        )
+                elif kind == "stop":
+                    await websocket.send_json(await session.stop())
+                    break
+                else:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "detail": f"Unknown message type {kind!r}.",
+                        }
+                    )
+        except WebSocketDisconnect:
+            pass
+        finally:
+            drain_task.cancel()
+            try:
+                await session.stop()
+            except Exception:
+                pass
 
     # --- System status + activity (Phase 9, plan §6 right panel / top bar)
     # Real readings only: stdlib resource data, live DB counts, live
@@ -1546,9 +1915,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     note="Interactive MapLibre world map: city search, zoom/pan, markers, selected-city info.",
                 ),
                 "voice_conversation": SystemFeatureResponse(
-                    available=False,
+                    available=True,
                     phase=11,
-                    note="Streaming voice conversation arrives in Phase 11.",
+                    note="Streaming voice conversation: Edge TTS primary, Gemini fallback, Piper local fallback; faster-whisper STT; energy VAD; barge-in.",
                 ),
             },
         )

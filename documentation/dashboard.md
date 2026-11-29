@@ -49,7 +49,7 @@ later phase is labelled honestly and has no pretend button.
 | UNIQUE AI logo | Brand mark (CSS orb, own design) |
 | Online/Offline pill | `GET /health`, polled every 15 s; "Offline" when unreachable |
 | Notifications | Drawer listing `GET /api/system/activity` (real audit events); badge = event count |
-| Voice settings | Drawer with the real voice config per persona from `GET /api/personas` (voice id, provider, language, gender) |
+| Voice settings | Drawer with the real voice provider status from `GET /api/voice/status` (Edge/Gemini/Piper, STT model, VAD), working speed/volume/pitch sliders per persona (`POST /api/voice/settings`), and a test-voice button (`POST /api/voice/synthesize`) — Phase 11, see `documentation/voice.md` |
 | Settings | Drawer: `GET /api/brain/providers` (active/configured flags, no keys), the Phase 10/11 feature map from `GET /api/system/status`, memory-backup export download |
 | Profile | Drawer: `GET /api/auth/me` + sign out (`POST /api/auth/logout`) |
 | Sign out | `POST /api/auth/logout`, token cleared, login view shown |
@@ -73,8 +73,13 @@ later phase is labelled honestly and has no pretend button.
 - **Conversation history.** `GET /api/memory/conversations`; clicking an
   entry loads it via `GET /api/memory/conversations/{id}`. "New chat"
   starts a fresh conversation.
-- **Voice conversation.** Deliberately NO button: streaming voice is
-  Phase 11. A plain note under the chat box says so.
+- **Voice conversation (Phase 11).** A real panel under the chat box:
+  “Start talking” opens the microphone (`getUserMedia`, 16 kHz PCM
+  over `/ws/voice`); the state line shows idle / listening /
+  speaking / reconnecting, the transcript line shows the live
+  transcript, and “Stop speaking” interrupts the reply (barge-in).
+  While a reply plays, the speaking persona's avatar shows the
+  Phase 9 "speaking" pulse. See `documentation/voice.md`.
 
 ### Center panel — world map
 
@@ -130,7 +135,7 @@ screenshot (`GET .../screenshot`, rendered as an image), and close
   audit_events, conversations, memories, open_agent_tasks,
   distributed_tasks}, providers, secrets_encrypted, workspaces:
   [{agent, status}], features: {interactive_map: {available: true,
-  phase: 10, ...}, voice_conversation: {available: false, phase: 11,
+  phase: 10, ...}, voice_conversation: {available: true, phase: 11,
   ...}}}`. Readings that are unavailable on a platform are `null`,
   never invented.
 - `GET /api/system/activity?limit=N` (owner-only, default 20, capped at
@@ -144,10 +149,10 @@ and limit.
 
 ## What is honestly NOT in this phase
 
-- Voice conversation (STT/TTS/streaming, speed/volume) — Phase 11.
 - Emergency stop / agent permissions / audit-log UI beyond the activity
   list — Phase 13.
 - Electron packaging — Phase 14.
+- Live microphone capture + hearing TTS audio in this VM (no mic/speakers) — the voice loop is proven with pre-recorded audio; see `documentation/voice.md`.
 
 ## Removal: the old front is gone
 

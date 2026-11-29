@@ -15,6 +15,26 @@
     typingTimer: null,
   };
 
+  /* Phase 11 voice conversation (plan §10): browser mic via
+     getUserMedia, 16 kHz PCM over /ws/voice, reply audio played back
+     as a blob. Nothing here is faked: the mic line reports the real
+     permission outcome, and the socket reconnects with backoff. */
+  var voice = {
+    socket: null,
+    wantMic: false,
+    intentionalClose: false,
+    reconnectDelayMs: 1000,
+    reconnectTimer: null,
+    mediaStream: null,
+    audioContext: null,
+    captureNode: null,
+    pcmBuffer: [],
+    replyChunks: [],
+    replyMediaType: "audio/mpeg",
+    audioEl: null,
+    speaking: false,
+  };
+
   function $(id) { return document.getElementById(id); }
   function esc(s) {
     return String(s == null ? "" : s)
@@ -330,6 +350,9 @@
         state.activePersona = res.active_persona;
         state.conversationId = null;
         markActivePersona();
+        if (voice.socket && voice.socket.readyState === 1) {
+          voice.socket.send(JSON.stringify({ type: "start", persona: res.active_persona }));
+        }
         addChatMessage("system", "Now talking with " + res.display_name + ". Conversation memory is shared — nothing was lost.");
         loadHistory();
       })
@@ -387,6 +410,204 @@
         $("chatMeta").textContent = "";
         addChatMessage("system", "Chat failed: " + err.message);
       });
+  }
+
+  /* ---------- voice conversation (Phase 11, plan §10) ---------- */
+  function voiceSetState(text, speaking) {
+    $("voiceState").textContent = "Voice: " + text;
+    voice.speaking = !!speaking;
+    $("voiceStopBtn").hidden = !speaking;
+    setSpeaking(state.activePersona, !!speaking);
+  }
+  function voiceSetMicLine(text) {
+    $("voiceMicLine").textContent = "Microphone: " + text;
+  }
+  function voiceSocketUrl() {
+    var scheme = window.location.protocol === "https:" ? "wss://" : "ws://";
+    return scheme + window.location.host + "/ws/voice?token=" + encodeURIComponent(state.token || "");
+  }
+  function voicePlayReply() {
+    if (!voice.replyChunks.length) return;
+    var blob = new Blob(voice.replyChunks, { type: voice.replyMediaType });
+    voice.replyChunks = [];
+    var url = URL.createObjectURL(blob);
+    if (voice.audioEl) { voice.audioEl.pause(); }
+    var audio = new Audio(url);
+    voice.audioEl = audio;
+    voiceSetState("speaking", true);
+    audio.onended = function () {
+      URL.revokeObjectURL(url);
+      voice.audioEl = null;
+      voiceSetState("listening", false);
+    };
+    audio.onerror = function () {
+      URL.revokeObjectURL(url);
+      voice.audioEl = null;
+      voiceSetState("listening", false);
+      $("voiceTranscript").textContent = "Could not play the reply audio (" + voice.replyMediaType + ").";
+    };
+    audio.play().catch(function (err) {
+      voiceSetState("listening", false);
+      $("voiceTranscript").textContent = "Could not play the reply audio: " + err.message;
+    });
+  }
+  function voiceHandleJson(data) {
+    if (!data || typeof data !== "object") return;
+    if (data.type === "transcript") {
+      var text = (data.text || "").trim();
+      $("voiceTranscript").textContent = text ? "You: " + text : "You: (nothing heard — try again)";
+      if (text) addChatMessage("user", text, "You (voice)");
+    } else if (data.type === "reply") {
+      var label = data.persona === "unique" ? "UNIQUE" : "UNICA";
+      addChatMessage("assistant", data.text, label + " (voice)");
+      loadHistory();
+    } else if (data.type === "state") {
+      if (data.state === "listening") voiceSetState("listening", false);
+      else if (data.state === "speaking") voiceSetState("speaking", true);
+      else if (data.state === "idle") voiceSetState("idle", false);
+    } else if (data.type === "audio_start") {
+      voice.replyChunks = [];
+      voice.replyMediaType = data.media_type || "audio/mpeg";
+    } else if (data.type === "audio_end") {
+      voicePlayReply();
+    } else if (data.type === "interrupted") {
+      if (voice.audioEl) { voice.audioEl.pause(); voice.audioEl = null; }
+      voice.replyChunks = [];
+      voiceSetState("listening", false);
+      $("voiceTranscript").textContent = "Interrupted — listening.";
+    } else if (data.type === "error") {
+      $("voiceTranscript").textContent = "Voice error: " + (data.detail || "unknown error");
+    }
+  }
+  function voiceConnect() {
+    if (!state.token) return;
+    var socket = new WebSocket(voiceSocketUrl());
+    socket.binaryType = "arraybuffer";
+    voice.socket = socket;
+    voiceSetState("connecting…", false);
+    socket.onopen = function () {
+      voice.reconnectDelayMs = 1000;
+      voiceSetState("listening", false);
+      socket.send(JSON.stringify({ type: "start", persona: state.activePersona }));
+    };
+    socket.onmessage = function (event) {
+      if (typeof event.data === "string") {
+        try { voiceHandleJson(JSON.parse(event.data)); }
+        catch (e) { $("voiceTranscript").textContent = "Voice error: bad message from server."; }
+      } else if (event.data instanceof ArrayBuffer) {
+        voice.replyChunks.push(event.data);
+      }
+    };
+    socket.onclose = function () {
+      voice.socket = null;
+      if (!voice.wantMic) { voiceSetState("idle", false); return; }
+      voiceSetState("reconnecting…", false);
+      clearTimeout(voice.reconnectTimer);
+      voice.reconnectTimer = setTimeout(function () {
+        voice.reconnectDelayMs = Math.min(voice.reconnectDelayMs * 2, 30000);
+        voiceConnect();
+      }, voice.reconnectDelayMs);
+    };
+    socket.onerror = function () {
+      /* onclose follows with the reconnect; nothing to do here. */
+    };
+  }
+  function voiceSendPcm(floatSamples) {
+    if (!voice.socket || voice.socket.readyState !== 1) return;
+    for (var i = 0; i < floatSamples.length; i++) voice.pcmBuffer.push(floatSamples[i]);
+    while (voice.pcmBuffer.length >= 320) {
+      var frame = voice.pcmBuffer.splice(0, 320);
+      var pcm = new Int16Array(320);
+      for (var j = 0; j < 320; j++) {
+        var s = Math.max(-1, Math.min(1, frame[j]));
+        pcm[j] = s < 0 ? s * 32768 : s * 32767;
+      }
+      voice.socket.send(pcm.buffer);
+    }
+  }
+  function voiceStartCapture(stream) {
+    var AudioCtx = window.AudioContext || window.webkitAudioContext;
+    var ctx = new AudioCtx({ sampleRate: 16000 });
+    voice.audioContext = ctx;
+    var source = ctx.createMediaStreamSource(stream);
+    var processorCode =
+      "class VoiceCapture extends AudioWorkletProcessor {" +
+      "  process(inputs) {" +
+      "    var input = inputs[0];" +
+      "    if (input && input[0]) this.port.postMessage(input[0]);" +
+      "    return true;" +
+      "  }" +
+      "}" +
+      "registerProcessor('voice-capture', VoiceCapture);";
+    function fallbackScriptProcessor() {
+      var node = ctx.createScriptProcessor(4096, 1, 1);
+      node.onaudioprocess = function (e) {
+        voiceSendPcm(e.inputBuffer.getChannelData(0));
+      };
+      source.connect(node);
+      node.connect(ctx.destination);
+      voice.captureNode = node;
+    }
+    if (ctx.audioWorklet) {
+      var url = URL.createObjectURL(new Blob([processorCode], { type: "application/javascript" }));
+      ctx.audioWorklet.addModule(url).then(function () {
+        var node = new AudioWorkletNode(ctx, "voice-capture");
+        node.port.onmessage = function (e) { voiceSendPcm(e.data); };
+        source.connect(node);
+        voice.captureNode = node;
+      }).catch(function () { fallbackScriptProcessor(); });
+    } else {
+      fallbackScriptProcessor();
+    }
+  }
+  function voiceStart() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      voiceSetMicLine("unavailable — this browser has no microphone capture (getUserMedia missing).");
+      return;
+    }
+    voice.wantMic = true;
+    voice.intentionalClose = false;
+    $("voiceMicBtn").textContent = "Stop talking";
+    voiceSetMicLine("requesting permission…");
+    navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, sampleRate: 16000, channelCount: 1 },
+    }).then(function (stream) {
+      voice.mediaStream = stream;
+      voiceSetMicLine("granted — listening. Speak, then pause; the reply plays back automatically.");
+      voiceStartCapture(stream);
+      if (!voice.socket) voiceConnect();
+      else if (voice.socket.readyState === 1) voice.socket.send(JSON.stringify({ type: "start", persona: state.activePersona }));
+    }).catch(function (err) {
+      voice.wantMic = false;
+      $("voiceMicBtn").textContent = "Start talking";
+      if (err && err.name === "NotAllowedError") voiceSetMicLine("denied — microphone permission was refused. Allow it in the browser address bar and try again.");
+      else if (err && (err.name === "NotFoundError" || err.name === "OverconstrainedError")) voiceSetMicLine("no device — no microphone was found on this machine.");
+      else voiceSetMicLine("error — " + (err ? err.message : "unknown error"));
+      voiceSetState("idle", false);
+    });
+  }
+  function voiceStop() {
+    voice.wantMic = false;
+    voice.intentionalClose = true;
+    clearTimeout(voice.reconnectTimer);
+    if (voice.socket) { try { voice.socket.close(); } catch (e) { /* already closed */ } voice.socket = null; }
+    if (voice.mediaStream) { voice.mediaStream.getTracks().forEach(function (t) { t.stop(); }); voice.mediaStream = null; }
+    if (voice.audioContext) { voice.audioContext.close().catch(function () {}); voice.audioContext = null; }
+    voice.captureNode = null;
+    voice.pcmBuffer = [];
+    if (voice.audioEl) { voice.audioEl.pause(); voice.audioEl = null; }
+    voice.replyChunks = [];
+    $("voiceMicBtn").textContent = "Start talking";
+    voiceSetMicLine("off.");
+    voiceSetState("idle", false);
+  }
+  function voiceInterrupt() {
+    if (voice.audioEl) { voice.audioEl.pause(); voice.audioEl = null; }
+    voice.replyChunks = [];
+    if (voice.socket && voice.socket.readyState === 1) {
+      voice.socket.send(JSON.stringify({ type: "interrupt" }));
+    }
+    voiceSetState("listening", false);
   }
 
   /* ---------- history ---------- */
@@ -583,21 +804,85 @@
   }
   function openVoiceSettings() {
     openDrawer("Voice settings", function (body) {
-      api("/api/personas").then(function (list) {
-        if (!list) return;
-        list.forEach(function (p) {
-          var h = document.createElement("h3");
-          h.textContent = p.display_name + (p.is_active ? " (active)" : "");
-          body.appendChild(h);
-          kvRow(body, "Voice", p.voice.voice_id);
-          kvRow(body, "Provider", p.voice.provider);
-          kvRow(body, "Language", p.voice.language);
-          kvRow(body, "Gender", p.voice.gender);
+      var statusLine = document.createElement("p");
+      statusLine.className = "muted";
+      statusLine.textContent = "Loading voice status…";
+      body.appendChild(statusLine);
+      api("/api/voice/status").then(function (s) {
+        if (!s) return;
+        statusLine.textContent = "";
+        s.tts_providers.forEach(function (p) {
+          kvRow(body, "TTS " + p.role + " (" + p.name + ")", p.note);
         });
-        var p = document.createElement("p");
-        p.className = "muted";
-        p.textContent = "These are the configured voices. Streaming speech-to-text, text-to-speech, speed and volume controls arrive with the voice system in Phase 11 — there is no voice conversation button yet because the audio pipeline does not exist.";
-        body.appendChild(p);
+        kvRow(body, "Speech-to-text", s.stt.provider + " model " + s.stt.model + (s.stt.loaded ? " (loaded)" : " (loads on first use)") + (s.stt.load_error ? " — " + s.stt.load_error : ""));
+        kvRow(body, "Voice activity detection", s.vad.type + " (" + s.vad.sample_rate_hz + " Hz, " + s.vad.frame_ms + " ms frames)");
+        kvRow(body, "Transport", s.transport.type + " — " + s.transport.audio_format);
+        s.personas.forEach(function (persona) {
+          var h = document.createElement("h3");
+          h.textContent = persona.display_name + (persona.name === state.activePersona ? " (active)" : "");
+          body.appendChild(h);
+          kvRow(body, "Voice", persona.voice_id + " (" + persona.provider + ", " + persona.language + ")");
+          kvRow(body, "Fallback voice", persona.fallback_voice_id + " (" + persona.fallback_provider + ")");
+          function sliderRow(label, min, max, step, value, onChange) {
+            var wrap = document.createElement("div");
+            wrap.className = "kv";
+            var k = document.createElement("dt");
+            k.textContent = label;
+            var d = document.createElement("dd");
+            var input = document.createElement("input");
+            input.type = "range";
+            input.min = String(min); input.max = String(max); input.step = String(step);
+            input.value = String(value);
+            input.setAttribute("aria-label", label + " for " + persona.display_name);
+            var val = document.createElement("span");
+            val.textContent = " " + Number(value).toFixed(2);
+            input.addEventListener("change", function () {
+              val.textContent = " " + Number(input.value).toFixed(2);
+              onChange(Number(input.value));
+            });
+            d.appendChild(input);
+            d.appendChild(val);
+            wrap.appendChild(k);
+            wrap.appendChild(d);
+            body.appendChild(wrap);
+          }
+          function save(patch) {
+            api("/api/voice/settings", { method: "POST", body: Object.assign({ persona: persona.name }, patch) })
+              .catch(function (err) { drawerError(body, err); });
+          }
+          sliderRow("Speed", 0.5, 2, 0.05, persona.rate, function (v) { save({ rate: v }); });
+          sliderRow("Volume", 0, 1, 0.05, persona.volume, function (v) { save({ volume: v }); });
+          sliderRow("Pitch", 0.5, 2, 0.05, persona.pitch, function (v) { save({ pitch: v }); });
+          var testBtn = document.createElement("button");
+          testBtn.className = "btn btn-small";
+          testBtn.type = "button";
+          testBtn.textContent = "Test voice — hear “Assalam o Alaikum”";
+          testBtn.addEventListener("click", function () {
+            testBtn.disabled = true;
+            testBtn.textContent = "Speaking…";
+            fetch("/api/voice/synthesize", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "Authorization": "Bearer " + state.token },
+              body: JSON.stringify({ text: "السلام علیکم، میں " + (persona.name === "unique" ? "یونیک" : "یونیکا") + " ہوں۔", persona: persona.name }),
+            }).then(function (res) {
+              if (!res.ok) throw new Error("Synthesis failed: " + res.status);
+              return res.blob();
+            }).then(function (blob) {
+              var audio = new Audio(URL.createObjectURL(blob));
+              audio.onended = function () { testBtn.disabled = false; testBtn.textContent = "Test voice — hear “Assalam o Alaikum”"; };
+              audio.play();
+            }).catch(function (err) {
+              testBtn.disabled = false;
+              testBtn.textContent = "Test voice — hear “Assalam o Alaikum”";
+              drawerError(body, err);
+            });
+          });
+          body.appendChild(testBtn);
+        });
+        var note = document.createElement("p");
+        note.className = "muted";
+        note.textContent = "Speed and volume are saved per persona. The microphone itself lives under “Start talking” in the left panel — the browser asks for permission there, and the state is shown honestly (granted / denied / no device).";
+        body.appendChild(note);
       }).catch(function (err) { drawerError(body, err); });
     });
   }
@@ -876,6 +1161,11 @@
   });
   $("avatarUnique").addEventListener("click", function () { switchPersona("unique"); });
   $("avatarUnica").addEventListener("click", function () { switchPersona("unica"); });
+  $("voiceMicBtn").addEventListener("click", function () {
+    if (voice.wantMic) voiceStop();
+    else voiceStart();
+  });
+  $("voiceStopBtn").addEventListener("click", voiceInterrupt);
   $("profileBtn").addEventListener("click", openProfile);
   $("notificationsBtn").addEventListener("click", openNotifications);
   $("voiceSettingsBtn").addEventListener("click", openVoiceSettings);

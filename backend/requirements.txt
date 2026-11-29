@@ -15,3 +15,19 @@ pytest==8.3.4
 # (In this VM the stock downloader fails — see documentation/workspaces.md
 # for the manual download + extract that was used instead.)
 playwright==1.49.1
+# Phase 11 (plan §10): real voice conversation system.
+# Primary TTS (Edge TTS, free, no key) — the package's protocol helpers
+# are reused by voice/edge_tts_client.py; its own transport is NOT used
+# (it pins a certifi CA bundle that lacks this VM's egress CA — see
+# documentation/voice.md).
+edge-tts==7.2.1
+aiohttp==3.14.5
+# Local speech-to-text (faster-whisper, CPU, no key). av MUST stay <15:
+# av 19 removed the `metadata_errors` keyword faster-whisper 1.2.1
+# passes to av.open (verified 2026-11-29); av 14.2.0 is the newest
+# version with a cp312 wheel here.
+faster-whisper==1.2.1
+av==14.2.0
+# Local neural TTS fallback (Piper, CPU, no key; Urdu voices
+# ur_PK-fasih-medium / ur_PK-aegis_female-medium, downloaded once).
+piper-tts==1.3.0

@@ -11,11 +11,12 @@ coordinate all seven agents (ORION, NOVA, PIXEL, ATLAS, NEXUS, QUANTUM,
 CHRONOS — Phase 6), and both understand Urdu, English and Roman Urdu.
 
 Voice configuration is defined HERE, now, so the Phase 11 voice system
-has a real record to wire up — but the TTS/STT wiring itself is Phase 11
-and is NOT built in this phase. Every :class:`VoiceConfig` carries
-``status="defined-not-wired"`` and ``implemented_in_phase=11`` so nothing
-here can be mistaken for a working voice. No audio is produced or
-claimed in this phase.
+has a real record to wire up — and Phase 11 HAS wired it up: the
+pipeline in ``voice/`` synthesises these exact voices (Edge TTS
+primary, Gemini fallback, Piper local fallback) and the STT/VAD loop
+in ``backend/main.py`` (``/ws/voice``) drives conversations through
+them. Every :class:`VoiceConfig` therefore carries
+``status="wired"`` and ``implemented_in_phase=11``.
 """
 
 from __future__ import annotations
@@ -48,11 +49,12 @@ DEFAULT_PERSONA = "unica"
 class VoiceConfig:
     """Voice settings for one persona — a CONFIGURATION record, not audio.
 
-    ``status`` is always ``"defined-not-wired"`` until Phase 11 builds the
-    real STT/TTS pipeline (streaming speech, VAD, interruption, fallback
-    providers). ``provider``/``voice_id`` name the voice Phase 11 must
-    connect: the free Edge TTS neural voices (no key needed) as primary,
-    Gemini TTS (the old app's Salman/Sulafat voices) as fallback.
+    ``status`` is ``"wired"``: Phase 11 built the real STT/TTS pipeline
+    (streaming speech, VAD, interruption, fallback providers) around
+    these records. ``provider``/``voice_id`` name the voice the
+    pipeline connects: the free Edge TTS neural voices (no key needed)
+    as primary, Gemini TTS (the old app's Salman/Sulafat voices) as
+    fallback, local Piper TTS as the offline fallback.
     """
 
     gender: str  # "male" | "female"
@@ -64,7 +66,7 @@ class VoiceConfig:
     rate: float = 1.0  # speaking rate multiplier (Phase 11 honours this)
     pitch: float = 1.0  # pitch multiplier (Phase 11 honours this)
     volume: float = 1.0  # 0.0–1.0 (Phase 11 honours this)
-    status: str = "defined-not-wired"
+    status: str = "wired"
     implemented_in_phase: int = 11
 
 

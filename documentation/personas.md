@@ -98,16 +98,19 @@ No token → `401`.
 
 ## Voice config — honest status
 
-The voice records in `personalities/definitions.py` are **configuration
-only**: provider + voice ID, fallback provider + voice ID, rate/pitch/
-volume defaults. No audio is produced in this phase. Every record
-carries `"status": "defined-not-wired"` and `"implemented_in_phase": 11`.
+The voice records in `personalities/definitions.py` are the
+configuration the Phase 11 voice pipeline wires up: provider + voice
+ID, fallback provider + voice ID, rate/pitch/volume defaults. Every
+record carries `"status": "wired"` and `"implemented_in_phase": 11`.
 
-Phase 11 builds the real voice system (streaming STT/TTS, Urdu
+Phase 11 built the real voice system (streaming STT/TTS, Urdu
 pronunciation, VAD, interruptible speech, reconnection, fallback
-provider) and wires these exact records up. Until then, hearing a
-persona speak is **UNTESTED** — this VM has no microphone or speakers,
-so live voice can only be tested on the user's laptop.
+providers) around these exact records — see
+`documentation/voice.md`. Hearing a persona speak live is still
+**UNTESTED** in this VM — it has no microphone or speakers — but the
+full loop is proven end-to-end with pre-recorded audio
+(`scripts/verify_voice.py`); live mic + playback can only be tested
+on the user's laptop.
 
 ## Agent coordination interface
 
@@ -128,9 +131,10 @@ engine is Phase 7; until then no delegation is executed.
   the persona's own name (`persona` column). Full memory services
   (search/edit/export/backup) are Phase 5.
 
-## What Phase 11 still adds (not built here)
+## What Phase 11 added (built after this phase)
 
 Streaming speech recognition and generation, voice activity detection,
-interruption handling, reconnect logic, fallback voice providers,
-continuous conversation, and 24/7 operation (which needs a powered
-computer/server, internet and available providers — plan §2).
+interruption handling, reconnect logic, fallback voice providers and
+continuous conversation — see `documentation/voice.md`. 24/7 operation
+still needs a powered computer/server, internet and available
+providers (plan §2).

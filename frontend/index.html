@@ -79,7 +79,15 @@
         <input id="chatInput" type="text" placeholder="Ask UNIQUE AI anything&hellip;" autocomplete="off" maxlength="10000" required>
         <button type="submit" class="btn btn-primary">Send</button>
       </form>
-      <p class="phase-note">Voice conversation arrives in Phase 11. Text chat works now.</p>
+      <div id="voicePanel" class="voice-panel">
+        <div class="voice-row">
+          <button id="voiceMicBtn" class="btn btn-primary" type="button">Start talking</button>
+          <button id="voiceStopBtn" class="btn btn-danger" type="button" hidden>Stop speaking</button>
+          <span id="voiceState" class="voice-state" role="status">Voice: idle</span>
+        </div>
+        <p id="voiceMicLine" class="muted">Microphone: not requested yet. Click “Start talking” — the browser will ask for microphone permission.</p>
+        <p id="voiceTranscript" class="voice-transcript" aria-live="polite"></p>
+      </div>
 
       <div class="history">
         <div class="history-head">

@@ -49,7 +49,7 @@ UNIQUE-AI/
 - [ ] Phase 8 — Seven live browser workspaces
 - [ ] Phase 9 — Desktop dashboard + avatars
 - [x] Phase 10 — Interactive world map (MapLibre) (see `documentation/map.md`)
-- [ ] Phase 11 — Voice system
+- [x] Phase 11 — Voice system (see `documentation/voice.md`)
 - [ ] Phase 12 — Integrations
 - [ ] Phase 13 — Security, emergency stop, logs, backups
 - [ ] Phase 14 — Automated tests, bug fixes, installation
@@ -105,8 +105,8 @@ UNIQUE-AI/
   default) — identity, system prompt, Urdu/English/Roman Urdu, shared
   memory + conversation context, and a delegation interface to all seven
   agents (`persona.delegate(agent, title)`). Voice configs are defined
-  per persona (Edge TTS neural voices + Gemini TTS fallback) but are
-  **not wired** — real STT/TTS is Phase 11 (see `documentation/personas.md`).
+  per persona (Edge TTS neural voices + Gemini TTS fallback) and are
+  **wired** by Phase 11 (see `documentation/voice.md`).
 - **Lossless switching**: the active persona is one `preferences` row
   (`active_persona`); switching never touches conversations, messages or
   agent tasks. Owner-only (`POST /api/personas/switch`), audited.

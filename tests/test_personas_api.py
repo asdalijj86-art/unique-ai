@@ -51,10 +51,10 @@ def test_list_personas_default_is_unica(client):
     assert unica["coordinated_agents"] == [
         "ORION", "NOVA", "PIXEL", "ATLAS", "NEXUS", "QUANTUM", "CHRONOS",
     ]
-    # Voice config present, distinct, and honestly marked not-yet-wired.
+    # Voice config present, distinct, and wired by Phase 11.
     assert unica["voice"]["gender"] == "female"
     assert unica["voice"]["voice_id"]
-    assert unica["voice"]["status"] == "defined-not-wired"
+    assert unica["voice"]["status"] == "wired"
     assert unica["voice"]["implemented_in_phase"] == 11
     unique = by_name["unique"]
     assert unique["display_name"] == "UNIQUE"
