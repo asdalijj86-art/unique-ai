@@ -1,0 +1,119 @@
+"""Versioned schema migrations (Master Plan 2 v3, Phase 2 — cloud base).
+
+The schema has a version, recorded in the ``schema_migrations`` table
+(one row per applied version). Migrations are idempotent: running
+them twice changes nothing the second time. They work on both
+backends (SQLite local, PostgreSQL cloud) — dialect differences are
+handled explicitly (``ADD COLUMN IF NOT EXISTS`` on PostgreSQL,
+inspector check + plain ``ADD COLUMN`` on SQLite), never with a
+SQLite-only PRAGMA on the Postgres path.
+
+Versions:
+- v1 — the Master Plan 1 base schema (all Plan 1 tables).
+- v2 — Phase 2 cloud base: per-device session columns, the sync
+  change-history + offline-queue tables, and the account-deletion
+  request table (user decision 1 + 2).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    Column,
+    DateTime,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    inspect,
+    text,
+)
+
+from database.models import Base
+
+SCHEMA_VERSION = 2
+
+_MIGRATION_TABLE = "schema_migrations"
+
+
+def _migration_table() -> Table:
+    return Table(
+        _MIGRATION_TABLE,
+        MetaData(),
+        Column("version", Integer, primary_key=True),
+        Column("applied_at", DateTime(timezone=True), nullable=False),
+    )
+
+
+def get_schema_version(engine) -> int:
+    """Highest applied migration version (0 = never migrated)."""
+    inspector = inspect(engine)
+    if _MIGRATION_TABLE not in inspector.get_table_names():
+        return 0
+    table = _migration_table()
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(f"SELECT MAX(version) FROM {_MIGRATION_TABLE}")
+        ).fetchone()
+    return int(rows[0]) if rows and rows[0] is not None else 0
+
+
+def _record_version(conn, version: int) -> None:
+    conn.execute(
+        text(
+            f"INSERT INTO {_MIGRATION_TABLE} (version, applied_at) "
+            "VALUES (:version, :applied_at)"
+        ),
+        {
+            "version": version,
+            "applied_at": datetime.now(timezone.utc),
+        },
+    )
+
+
+def _ensure_column(conn, dialect_name: str, table: str, column: str, ddl_type: str) -> None:
+    """Add ``column`` to ``table`` if it is not already there.
+
+    SQLite: check via the inspector, then plain ADD COLUMN. PostgreSQL:
+    ``ADD COLUMN IF NOT EXISTS`` (safe to run twice). Other dialects:
+    inspector check + plain ADD COLUMN.
+    """
+    if dialect_name == "postgresql":
+        conn.execute(
+            text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {ddl_type}")
+        )
+        return
+    inspector = inspect(conn)
+    existing = {c["name"] for c in inspector.get_columns(table)}
+    if column not in existing:
+        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}"))
+
+
+def apply_migrations(engine) -> int:
+    """Apply every pending migration, in order. Returns the schema
+    version afterwards. Safe to call on every startup (``init_db``)."""
+    table = _migration_table()
+    table.create(bind=engine, checkfirst=True)
+    current = get_schema_version(engine)
+    with engine.begin() as conn:
+        if current < 1:
+            # v1 — the whole Plan 1 base schema (no-op on a fresh DB
+            # beyond create_all; on an existing DB it creates only
+            # the tables that are missing).
+            Base.metadata.create_all(bind=engine)
+            _record_version(conn, 1)
+            current = 1
+        if current < 2:
+            # v2 — Phase 2 tables (create_all is idempotent) + the
+            # per-device columns on the pre-existing sessions table.
+            Base.metadata.create_all(bind=engine)
+            for column, ddl_type in (
+                ("device_id", "VARCHAR(128)"),
+                ("device_name", "VARCHAR(128)"),
+                ("last_seen_at", "TIMESTAMP"),
+            ):
+                _ensure_column(conn, engine.dialect.name, "sessions", column, ddl_type)
+            _record_version(conn, 2)
+            current = 2
+    return current

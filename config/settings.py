@@ -44,6 +44,27 @@ class Settings:
     # Primary provider name: "mock" (default, test-only, no key needed) or
     # "gemini" (real; needs GEMINI_API_KEY). See documentation/core-brain.md.
     provider: str = field(default_factory=lambda: os.environ.get("UNIQUE_AI_PROVIDER", "mock"))
+    # --- Master Plan 2 v3, Phase 2 (cloud base) ---
+    # Free-infrastructure endpoints (non-secret config only — the
+    # credentials themselves, if any, are separate env vars and are
+    # never returned by any API). Empty = not configured = the
+    # matching cloud feature honestly reports "needs-credentials"
+    # and the server keeps working locally. See
+    # documentation/cloud-base.md for the free-tier limits.
+    cloudflare_pages_url: str = field(default_factory=lambda: os.environ.get("CLOUDFLARE_PAGES_URL", ""))
+    r2_bucket: str = field(default_factory=lambda: os.environ.get("CLOUDFLARE_R2_BUCKET", ""))
+    uptime_robot_monitor_url: str = field(default_factory=lambda: os.environ.get("UPTIME_ROBOT_MONITOR_URL", ""))
+
+    @property
+    def database_backend(self) -> str:
+        """``"sqlite"`` (local/offline) or ``"postgresql"`` (Neon cloud)."""
+        from database.providers import detect_backend
+
+        return detect_backend(self.database_url)
+
+    @property
+    def is_cloud_database(self) -> bool:
+        return self.database_backend == "postgresql"
     # Comma-separated fallback providers, tried in order when the primary
     # keeps failing. Empty by default — the mock is NEVER an implicit
     # fallback (a silent fallback to fake answers would be a lie).

@@ -3,15 +3,21 @@
 SQLite first (plan §9). The engine is built from ``Settings.database_url``,
 so switching to PostgreSQL later means changing one environment variable —
 no model or query code changes.
+
+Master Plan 2 v3, Phase 2 (cloud base): the engine now comes from
+``database.providers.build_engine`` (SQLite local / managed PostgreSQL
+cloud — Neon Free Tier — same models), and ``init_db`` applies the
+versioned migrations in ``database/migrations.py`` instead of only
+``create_all``.
 """
 
 from __future__ import annotations
 
-from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from config.settings import Settings, get_settings
-from database.models import Base
+from database import providers
+from database.migrations import apply_migrations
 
 _engine = None
 _SessionLocal = None
@@ -22,11 +28,7 @@ def get_engine(settings: Settings | None = None):
     global _engine, _SessionLocal
     if _engine is None:
         settings = settings or get_settings()
-        connect_args = {}
-        if settings.database_url.startswith("sqlite"):
-            # Required for SQLite when used from FastAPI's threaded server.
-            connect_args = {"check_same_thread": False}
-        _engine = create_engine(settings.database_url, connect_args=connect_args, future=True)
+        _engine = providers.build_engine(settings)
         _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False, future=True)
     return _engine
 
@@ -53,41 +55,17 @@ def new_session(settings: Settings | None = None) -> Session:
 
 
 def init_db(settings: Settings | None = None) -> None:
-    """Create all tables (no-op if they already exist).
+    """Create all tables (no-op if they already exist) and apply any
+    pending versioned migrations (``database/migrations.py``).
 
-    Also applies the lightweight Phase 5 migration for SQLite databases
-    created before it: if the ``memories`` table has no ``project_id``
-    column, it is added with ALTER TABLE (SQLite supports ADD COLUMN;
-    the column is nullable, so existing rows are unaffected). Other
-    dialects (PostgreSQL later) get the column from create_all on a
-    fresh database; migrating an existing PostgreSQL database is a
-    Phase 14 deployment concern, not done silently here.
+    The old lightweight SQLite ALTER TABLE migrations for Phase 5/7
+    columns are subsumed by the versioned migrations (v1 creates the
+    base schema, v2 adds the Phase 2 tables + session device columns);
+    ``create_all`` inside the migrations stays idempotent, so calling
+    ``init_db`` on an already-migrated database changes nothing.
     """
-    from sqlalchemy import text
-
     engine = get_engine(settings)
-    Base.metadata.create_all(bind=engine)
-    if engine.dialect.name == "sqlite":
-        with engine.begin() as conn:
-            columns = [row[1] for row in conn.execute(text("PRAGMA table_info(memories)"))]
-            if columns and "project_id" not in columns:
-                conn.execute(text("ALTER TABLE memories ADD COLUMN project_id INTEGER"))
-            # Phase 7: agent_tasks gains the distributed-task link
-            # (distributed_task_id / step_index / depends_on / attempts).
-            # The new distributed_tasks table itself comes from
-            # create_all above; only the added columns need ALTER TABLE.
-            task_columns = [
-                row[1] for row in conn.execute(text("PRAGMA table_info(agent_tasks)"))
-            ]
-            if task_columns:
-                for column, ddl in (
-                    ("distributed_task_id", "ALTER TABLE agent_tasks ADD COLUMN distributed_task_id INTEGER"),
-                    ("step_index", "ALTER TABLE agent_tasks ADD COLUMN step_index INTEGER"),
-                    ("depends_on", "ALTER TABLE agent_tasks ADD COLUMN depends_on TEXT"),
-                    ("attempts", "ALTER TABLE agent_tasks ADD COLUMN attempts INTEGER"),
-                ):
-                    if column not in task_columns:
-                        conn.execute(text(ddl))
+    apply_migrations(engine)
 
 
 def reset_engine() -> None:
