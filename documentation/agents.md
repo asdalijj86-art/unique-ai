@@ -410,7 +410,10 @@ Both drawers call only `/api/v1/*`.
 
 ## Honest limits (Phase 5 — NOT built, NOT hidden)
 
-- **Live browser workspaces per agent are Phase 6's full build.**
+- **Live browser workspaces per agent are Phase 6's full build —
+  BUILT in Phase 6 (v3 §6).** See the Phase 6 section below; the
+  bullet that follows in the original Phase 5 text is kept for the
+  record of what Phase 5 itself did not claim.
   Phase 5 reuses the Plan 1 workspace pattern (one persistent profile
   per agent, `~/.unique-ai/workspaces/<AGENT>`) and proves separation
   (T-5: distinct profile dirs, cross-agent use refused 403) — it does
@@ -432,3 +435,44 @@ Both drawers call only `/api/v1/*`.
   literal string). Phase 5's `app.js` change therefore does not
   invalidate old cached app shells; bumping it needs that test's
   literal updated in a later phase.
+
+## Master Plan 2 v3, Phase 6 — per-agent live browser workspaces (v3 §6)
+
+Phase 6 closes the gap Phase 5 named: the seven agents' live
+browser workspaces are now FULLY built on the v3 §6 surface — read
+pages, fill forms (submit only with the owner's explicit
+confirmation), download and upload files, multi-step web workflows,
+and sharing results between agents — all through each agent's own
+persistent Chromium profile. It reuses the Plan 1 workspace
+machinery (`browser/manager.py`: navigate/search/screenshot/close,
+per-agent profiles, honest states) and extends it with small
+clearly-marked Phase 6 additions; nothing is rebuilt as a separate
+standalone thing.
+
+The other half of the gap was wiring: the task engine ran subtasks
+through the brain only, and the Controller built its own engine with
+no workspace manager, so live workspace results never reached a
+Controller task. Phase 6 threads the app's workspace manager through
+`TaskEngine` → its `AgentService` and `AgentController` → its
+`TaskEngine` (optional parameter throughout; without one, behaviour
+is exactly Phase 5), and the v1 controller routes pass
+`app.state.workspace_manager`. After a successful brain run, a
+`web_search` / `research` subtask appends the real live workspace
+search results via the reused
+`AgentService._append_live_web_results` — a Controller task's
+combined answer now carries real result titles/URLs, and a workspace
+failure is recorded honestly instead of faking the `done` state.
+
+The versioned surface is `/api/v1/workspaces` + `/api/v1/agents/
+{agent}/workspace/*` (list, status, navigate, search, read, fill,
+download, multipart upload, attach, workflow, share, screenshot,
+close, close-all), mirroring the old `/api/workspaces/*` patterns
+exactly; the old routes are untouched. The workspace drawer calls
+only the v1 surface, with Read page + Download + Upload + Workflow +
+Share controls. Full detail: `documentation/workspaces.md`
+(Phase 6 section). Tests: `tests/test_phase6_agent_browsers.py`
+(23 tests: v1 surface, auth matrix, live browser checks, local-server
+fill/download/upload/attach, workflows, share, Controller web
+results, close-all) — T-5 (live-browser-workspace portion), T-6
+(share = cooperation evidence) and T-7 (controller web results)
+coverage.
