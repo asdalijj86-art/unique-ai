@@ -70,6 +70,24 @@ Phase 11 (voice conversation system, plan §10) adds:
   audio out, barge-in interruption, reconnectable (owner token in
   the ``?token=`` query parameter — browsers cannot set headers on
   a WebSocket handshake)
+
+Phase 12 (social media + other integrations, plan §11) adds:
+- GET  /api/integrations — all eight integrations, honest statuses
+- GET  /api/integrations/{name} — detail: required credentials,
+  supported workflows, last live-test result
+- POST /api/integrations/{name}/test — one live connection test
+  (409 needs-credentials, 502 provider failure, 200 only on a real
+  success — never a fake "connected")
+- POST /api/integrations/{name}/read — a read-only workflow
+  (search / list / profile), executed immediately, credential-gated
+- POST /api/integrations/{name}/draft — step 1 of the two-step
+  send/publish/delete flow: validates + stores a draft, executes
+  nothing
+- POST /api/integrations/{name}/confirm — step 2: executes the draft
+  only on this explicit call carrying the draft id
+All integration endpoints are owner-only. No direct send/publish
+endpoint exists anywhere — a mutating action without a confirmed
+draft is refused by design.
 """
 
 from __future__ import annotations
@@ -141,6 +159,17 @@ from browser.manager import (
 )
 from voice.errors import TTSError, VoiceProviderUnavailable
 from voice.service import VoiceService
+from integrations.base import (
+    IntegrationError,
+    NeedsCredentialsError,
+    UnsupportedActionError,
+)
+from integrations.service import (
+    DraftNotFound,
+    DraftNotPending,
+    IntegrationNotFound,
+    IntegrationService,
+)
 
 
 class RegisterRequest(BaseModel):
@@ -561,6 +590,21 @@ class ActivityEntryResponse(BaseModel):
     created_at: str | None = None
 
 
+class IntegrationDraftRequest(BaseModel):
+    # Validated manually so bad input is a 400, not a 422.
+    action: str = Field(default="")
+    payload: dict = Field(default_factory=dict)
+
+
+class IntegrationConfirmRequest(BaseModel):
+    draft_id: str = Field(default="")
+
+
+class IntegrationReadRequest(BaseModel):
+    action: str = Field(default="")
+    params: dict = Field(default_factory=dict)
+
+
 # Phase 9 (plan §6): process start time for the dashboard's uptime readout.
 _PROCESS_STARTED_AT = time.time()
 
@@ -866,6 +910,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Phase 11 (plan §10): the voice service is stateless — settings
     # live in the preferences table and are read per request.
     voice_service = VoiceService()
+    # Phase 12 (plan §11): one integration service per app instance —
+    # the registry, the last-test record per integration, and the
+    # in-memory pending drafts for the two-step confirmation flow.
+    integration_service = IntegrationService()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -878,10 +926,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="UNIQUE AI",
         description="UNIQUE AI backend — Master Plan 1",
-        version="0.7.0",
+        version="0.8.0",
         lifespan=lifespan,
     )
     app.state.workspace_manager = workspace_manager
+    app.state.integration_service = integration_service
 
     @app.get("/health")
     def health(db: SASession = Depends(get_db)):
@@ -1868,6 +1917,156 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception:
                 pass
 
+    # --- Integrations (Phase 12, plan §11) ---------------------------
+    # Owner-only. Statuses are honest by construction: the service
+    # reports "connected" only after a live test succeeded, and
+    # mutating actions exist ONLY as draft → confirm — there is no
+    # direct send/publish endpoint to call by mistake.
+
+    def _integration_error_to_http(exc: Exception) -> HTTPException:
+        if isinstance(exc, IntegrationNotFound):
+            return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+        if isinstance(exc, (DraftNotFound,)):
+            return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+        if isinstance(exc, DraftNotPending):
+            return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+        if isinstance(exc, NeedsCredentialsError):
+            return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+        if isinstance(exc, UnsupportedActionError):
+            return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        if isinstance(exc, IntegrationError):
+            return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+        if isinstance(exc, ValueError):
+            return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        raise exc
+
+    @app.get("/api/integrations")
+    def list_integrations_route(user: User = Depends(_current_owner)):
+        return integration_service.list_integrations()
+
+    @app.get("/api/integrations/{name}")
+    def get_integration_route(
+        name: str,
+        user: User = Depends(_current_owner),
+    ):
+        try:
+            return integration_service.detail(name)
+        except Exception as exc:
+            raise _integration_error_to_http(exc) from exc
+
+    @app.post("/api/integrations/{name}/test")
+    def test_integration_route(
+        name: str,
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            result = integration_service.test(name)
+        except Exception as exc:
+            raise _integration_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            event="integration.test",
+            user_id=user.id,
+            detail=f"Integration {name}: live test {result['status']}.",
+            ip_address=_client_ip(request),
+        )
+        return result
+
+    @app.post("/api/integrations/{name}/read")
+    def read_integration_route(
+        name: str,
+        req: IntegrationReadRequest,
+        user: User = Depends(_current_owner),
+    ):
+        if not (req.action or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide an 'action' (a read-only workflow).",
+            )
+        try:
+            return integration_service.execute_read(name, req.action.strip(), req.params)
+        except Exception as exc:
+            raise _integration_error_to_http(exc) from exc
+
+    @app.post("/api/integrations/{name}/draft")
+    def draft_integration_route(
+        name: str,
+        req: IntegrationDraftRequest,
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        if not (req.action or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide an 'action' (a mutating workflow).",
+            )
+        if not isinstance(req.payload, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Payload must be a JSON object.",
+            )
+        try:
+            draft = integration_service.create_draft(
+                name, req.action.strip(), req.payload, owner_id=user.id
+            )
+        except Exception as exc:
+            raise _integration_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            event="integration.draft_created",
+            user_id=user.id,
+            detail=f"Integration {name}: draft {draft.id} created for {draft.action} (not sent — awaiting confirmation).",
+            ip_address=_client_ip(request),
+        )
+        return {
+            **draft.as_dict(),
+            "requires_confirmation": True,
+            "message": "Draft created — nothing was sent. Confirm it with POST /api/integrations/"
+            f"{name}/confirm carrying draft_id {draft.id!r} to execute it.",
+        }
+
+    @app.post("/api/integrations/{name}/confirm")
+    def confirm_integration_route(
+        name: str,
+        req: IntegrationConfirmRequest,
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        if not (req.draft_id or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide a 'draft_id' from a draft created for this integration.",
+            )
+        try:
+            draft = integration_service.confirm_draft(
+                name, req.draft_id.strip(), owner_id=user.id
+            )
+        except Exception as exc:
+            raise _integration_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            event="integration.confirmed",
+            user_id=user.id,
+            detail=f"Integration {name}: draft {draft.id} confirmed and executed ({draft.action}).",
+            ip_address=_client_ip(request),
+        )
+        return draft.as_dict()
+
+    @app.get("/api/integrations/{name}/drafts")
+    def list_integration_drafts_route(
+        name: str,
+        user: User = Depends(_current_owner),
+    ):
+        try:
+            integration_service.get(name)
+        except Exception as exc:
+            raise _integration_error_to_http(exc) from exc
+        return integration_service.list_drafts(user.id)
+
     # --- System status + activity (Phase 9, plan §6 right panel / top bar)
     # Real readings only: stdlib resource data, live DB counts, live
     # provider flags, live workspace states. No invented numbers.
@@ -1918,6 +2117,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     available=True,
                     phase=11,
                     note="Streaming voice conversation: Edge TTS primary, Gemini fallback, Piper local fallback; faster-whisper STT; energy VAD; barge-in.",
+                ),
+                "integrations": SystemFeatureResponse(
+                    available=True,
+                    phase=12,
+                    note="Eight official-API integrations (WhatsApp, Facebook, Instagram, TikTok, YouTube, Gmail, Drive, Calendar): honest needs-credentials / connected statuses, read workflows, and draft → confirm for every send/publish/delete. No credentials configured — all eight report needs-credentials until the owner adds them.",
                 ),
             },
         )

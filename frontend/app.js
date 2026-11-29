@@ -928,6 +928,228 @@
     });
   }
 
+  /* ---------- integrations (Phase 12, plan §11) ---------- */
+  /* Every card shows the HONEST status from GET /api/integrations
+     (needs-credentials until the owner configures credentials —
+     never a fake "Connected"), the credentials each service needs,
+     a Test button that shows the real live-test result, read
+     workflows that run immediately, and draft → confirm for every
+     send / publish / delete: a draft executes nothing, and only an
+     explicit Confirm click (carrying the draft id) executes it. */
+  var INTEGRATION_DRAFT_EXAMPLES = {
+    "send_message": {
+      "whatsapp": { "to": "+96812345678", "body": "Hello from UNIQUE AI" },
+      "gmail": { "to": "someone@example.com", "subject": "Hello", "body": "Hello from UNIQUE AI" }
+    },
+    "publish_post": { "message": "Hello from UNIQUE AI" },
+    "publish_photo": { "image_url": "https://example.com/photo.jpg", "caption": "Hello from UNIQUE AI" },
+    "create_playlist": { "title": "UNIQUE AI picks", "privacy": "private" },
+    "update_video_title": { "video_id": "VIDEO_ID", "title": "New title" },
+    "create_draft": { "to": "someone@example.com", "subject": "Draft subject", "body": "Draft body" },
+    "create_folder": { "name": "UNIQUE AI folder" },
+    "rename_file": { "file_id": "FILE_ID", "name": "New name" },
+    "create_event": { "summary": "Meeting", "start": "2026-12-01T09:00:00+04:00", "end": "2026-12-01T10:00:00+04:00" },
+    "delete_event": { "event_id": "EVENT_ID" }
+  };
+  function integrationDraftExample(name, action) {
+    var byAction = INTEGRATION_DRAFT_EXAMPLES[action] || {};
+    var example = byAction[name] || byAction;
+    if (example && typeof example === "object" && Object.keys(example).length) return JSON.stringify(example, null, 2);
+    return "{}";
+  }
+  function openIntegrations() {
+    openDrawer("Integrations", function (body) {
+      var note = document.createElement("p");
+      note.className = "muted";
+      note.textContent = "Loading integrations…";
+      body.appendChild(note);
+      api("/api/integrations").then(function (list) {
+        if (!list) return;
+        body.innerHTML = "";
+        var intro = document.createElement("p");
+        intro.className = "muted";
+        intro.textContent = "Eight official-API integrations. A status is only “connected” after a live test succeeds with real credentials — with none configured, every integration honestly reports “needs-credentials”. Credentials are environment variables on the server (never entered or stored here). Sending, publishing and deleting always need two steps: create a draft, then confirm it.";
+        body.appendChild(intro);
+        list.forEach(function (entry) {
+          var card = document.createElement("div");
+          card.className = "int-card";
+          var h = document.createElement("h3");
+          h.textContent = entry.display_name;
+          card.appendChild(h);
+          var badge = document.createElement("span");
+          badge.className = "int-status int-" + entry.status;
+          badge.textContent = entry.status;
+          card.appendChild(badge);
+          var apiLine = document.createElement("p");
+          apiLine.className = "muted";
+          apiLine.textContent = entry.api + " — " + entry.api_base;
+          card.appendChild(apiLine);
+          if (entry.last_test) {
+            kvRow(card, "Last test", entry.last_test.status + " — " + (entry.last_test.detail || ""));
+          }
+          var credH = document.createElement("h4");
+          credH.textContent = "Credentials needed";
+          card.appendChild(credH);
+          var credUl = document.createElement("ul");
+          entry.required_credentials.forEach(function (c) {
+            var li = document.createElement("li");
+            li.textContent = c.label + " (" + c.env_var + ") — " + (c.configured ? "configured" : "not configured") + (c.where_to_get ? " — " + c.where_to_get : "");
+            credUl.appendChild(li);
+          });
+          card.appendChild(credUl);
+          var wfH = document.createElement("h4");
+          wfH.textContent = "Workflows";
+          card.appendChild(wfH);
+          var wfUl = document.createElement("ul");
+          entry.workflows.forEach(function (w) {
+            var li = document.createElement("li");
+            li.textContent = w.label + " (" + w.action + ", " + w.kind + ")" + (w.available ? "" : " — not available yet: " + w.unavailable_reason) + (w.credentials_configured ? "" : " — needs credentials");
+            wfUl.appendChild(li);
+          });
+          card.appendChild(wfUl);
+          var resultLine = document.createElement("p");
+          resultLine.className = "muted";
+          resultLine.setAttribute("role", "status");
+          var testBtn = document.createElement("button");
+          testBtn.className = "btn btn-small";
+          testBtn.type = "button";
+          testBtn.textContent = "Test connection";
+          testBtn.addEventListener("click", function () {
+            testBtn.disabled = true;
+            resultLine.textContent = "Testing — live call to " + entry.api + "…";
+            api("/api/integrations/" + entry.name + "/test", { method: "POST", body: {} })
+              .then(function (res) {
+                testBtn.disabled = false;
+                if (!res) return;
+                badge.textContent = res.status;
+                badge.className = "int-status int-" + res.status;
+                resultLine.textContent = "Test: " + res.status + " — " + (res.detail || "") + (res.account && Object.keys(res.account).length ? " (" + JSON.stringify(res.account) + ")" : "");
+              })
+              .catch(function (err) {
+                testBtn.disabled = false;
+                resultLine.textContent = "Test failed: " + err.message;
+              });
+          });
+          card.appendChild(testBtn);
+          card.appendChild(resultLine);
+          /* Read-only workflows run immediately (nothing is sent). */
+          var reads = entry.workflows.filter(function (w) { return w.kind === "read" && w.available; });
+          if (reads.length) {
+            var readH = document.createElement("h4");
+            readH.textContent = "Read / search";
+            card.appendChild(readH);
+            var readRow = document.createElement("div");
+            readRow.className = "row";
+            var readSel = document.createElement("select");
+            readSel.setAttribute("aria-label", "Read workflow for " + entry.display_name);
+            reads.forEach(function (w) {
+              var opt = document.createElement("option");
+              opt.value = w.action; opt.textContent = w.label;
+              readSel.appendChild(opt);
+            });
+            var readInput = document.createElement("input");
+            readInput.type = "text";
+            readInput.placeholder = "Search text / id (leave blank for profile)";
+            readInput.setAttribute("aria-label", "Search text or id");
+            var readBtn = document.createElement("button");
+            readBtn.className = "btn btn-small";
+            readBtn.type = "button";
+            readBtn.textContent = "Run";
+            var readOut = document.createElement("pre");
+            readOut.hidden = true;
+            readBtn.addEventListener("click", function () {
+              var params = {};
+              var q = readInput.value.trim();
+              if (q) params.q = q;
+              readOut.hidden = false;
+              readOut.textContent = "Running…";
+              api("/api/integrations/" + entry.name + "/read", { method: "POST", body: { action: readSel.value, params: params } })
+                .then(function (res) { if (res) readOut.textContent = JSON.stringify(res, null, 2).slice(0, 4000); })
+                .catch(function (err) { readOut.textContent = "Failed: " + err.message; });
+            });
+            readRow.appendChild(readSel);
+            readRow.appendChild(readInput);
+            readRow.appendChild(readBtn);
+            card.appendChild(readRow);
+            card.appendChild(readOut);
+          }
+          /* Mutating workflows: draft first, confirm second. */
+          var mutating = entry.workflows.filter(function (w) { return w.kind === "mutating" && w.available; });
+          if (mutating.length) {
+            var draftH = document.createElement("h4");
+            draftH.textContent = "Send / publish (draft → confirm)";
+            card.appendChild(draftH);
+            var draftSel = document.createElement("select");
+            draftSel.setAttribute("aria-label", "Mutating workflow for " + entry.display_name);
+            mutating.forEach(function (w) {
+              var opt = document.createElement("option");
+              opt.value = w.action; opt.textContent = w.label;
+              draftSel.appendChild(opt);
+            });
+            var payloadInput = document.createElement("textarea");
+            payloadInput.rows = 4;
+            payloadInput.value = integrationDraftExample(entry.name, draftSel.value);
+            payloadInput.setAttribute("aria-label", "Draft payload as JSON");
+            draftSel.addEventListener("change", function () {
+              payloadInput.value = integrationDraftExample(entry.name, draftSel.value);
+            });
+            var draftBtn = document.createElement("button");
+            draftBtn.className = "btn btn-small";
+            draftBtn.type = "button";
+            draftBtn.textContent = "Create draft (sends nothing)";
+            var draftList = document.createElement("ul");
+            function renderDraft(draft) {
+              var li = document.createElement("li");
+              li.textContent = draft.action + " — " + draft.status + " (draft " + draft.id + ") ";
+              if (draft.status === "pending") {
+                var confirmBtn = document.createElement("button");
+                confirmBtn.className = "btn btn-small btn-primary";
+                confirmBtn.type = "button";
+                confirmBtn.textContent = "Confirm — execute now";
+                confirmBtn.addEventListener("click", function () {
+                  confirmBtn.disabled = true;
+                  api("/api/integrations/" + entry.name + "/confirm", { method: "POST", body: { draft_id: draft.id } })
+                    .then(function (res) {
+                      if (!res) return;
+                      li.textContent = draft.action + " — " + res.status + (res.error ? " — " + res.error : "") + (res.result ? " — " + JSON.stringify(res.result).slice(0, 500) : "");
+                    })
+                    .catch(function (err) {
+                      confirmBtn.disabled = false;
+                      li.textContent = draft.action + " — confirm failed: " + err.message + " (draft stays pending — add credentials and confirm again)";
+                      li.appendChild(confirmBtn);
+                    });
+                });
+                li.appendChild(confirmBtn);
+              }
+              draftList.appendChild(li);
+            }
+            draftBtn.addEventListener("click", function () {
+              var payload;
+              try { payload = JSON.parse(payloadInput.value); }
+              catch (e) { resultLine.textContent = "Draft payload is not valid JSON: " + e.message; return; }
+              api("/api/integrations/" + entry.name + "/draft", { method: "POST", body: { action: draftSel.value, payload: payload } })
+                .then(function (res) {
+                  if (!res) return;
+                  resultLine.textContent = "Draft created — nothing was sent. Confirm it below to execute.";
+                  renderDraft(res);
+                })
+                .catch(function (err) { resultLine.textContent = "Draft failed: " + err.message; });
+            });
+            card.appendChild(draftSel);
+            card.appendChild(payloadInput);
+            card.appendChild(draftBtn);
+            card.appendChild(draftList);
+            api("/api/integrations/" + entry.name + "/drafts").then(function (drafts) {
+              if (!drafts) return;
+              drafts.filter(function (d) { return d.status === "pending"; }).forEach(renderDraft);
+            }).catch(function () { /* pending drafts are a bonus, not a failure */ });
+          }
+          body.appendChild(card);
+        });
+      }).catch(function (err) { drawerError(body, err); });
+    });
+  }
+
   /* ---------- agent workspace drawer ---------- */
   function openWorkspace(agent) {
     openDrawer(agent + " — live workspace", function (body) {
@@ -1168,6 +1390,7 @@
   $("voiceStopBtn").addEventListener("click", voiceInterrupt);
   $("profileBtn").addEventListener("click", openProfile);
   $("notificationsBtn").addEventListener("click", openNotifications);
+  $("integrationsBtn").addEventListener("click", openIntegrations);
   $("voiceSettingsBtn").addEventListener("click", openVoiceSettings);
   $("settingsBtn").addEventListener("click", openSettings);
   $("logoutBtn").addEventListener("click", doLogout);

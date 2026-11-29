@@ -50,7 +50,7 @@ UNIQUE-AI/
 - [ ] Phase 9 — Desktop dashboard + avatars
 - [x] Phase 10 — Interactive world map (MapLibre) (see `documentation/map.md`)
 - [x] Phase 11 — Voice system (see `documentation/voice.md`)
-- [ ] Phase 12 — Integrations
+- [x] Phase 12 — Integrations (see `documentation/integrations.md`)
 - [ ] Phase 13 — Security, emergency stop, logs, backups
 - [ ] Phase 14 — Automated tests, bug fixes, installation
 
@@ -116,6 +116,25 @@ UNIQUE-AI/
   answered.
 - **Tests** (`tests/`): 18 new persona unit + API tests, including the
   lossless-switch proof. Full suite: 86 passed.
+
+## Phase 12 — what was built
+
+- **Integrations** (`integrations/` + `backend/main.py`): eight real
+  official-API clients — WhatsApp Business Cloud API, Facebook /
+  Instagram Graph API v19.0, TikTok API v2, YouTube Data API v3,
+  Gmail API v1, Drive API v3, Calendar API v3 — with honest statuses
+  (`needs-credentials` with no credentials configured, `connected`
+  only after a live probe succeeds), credential gating from
+  environment variables only, read/search workflows, and a two-step
+  draft → confirm flow for every send / publish / delete (no direct
+  send endpoint exists). TikTok / YouTube video publishing is
+  honestly unavailable (upload flows not built) and refused, not
+  faked. Gmail ships `needs-credentials` under the standing boundary:
+  never accessed without the owner's explicit permission each time.
+  Dashboard: top-bar **Integrations** drawer with status badges,
+  Test buttons and draft/confirm controls. See
+  `documentation/integrations.md`.
+- **Tests** (`tests/`): 27 new integration tests. Full suite: 300 passed.
 
 ## Quick start (development)
 

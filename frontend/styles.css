@@ -226,6 +226,17 @@ input { font: inherit; }
 .ws-log { font-size: 12px; color: var(--muted); }
 .ws-shot { max-width: 100%; border: 1px solid var(--border); border-radius: 8px; }
 
+/* ---------- integrations (Phase 12, plan §11) ---------- */
+.int-card { border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin: 12px 0; }
+.int-card h3 { margin: 0 0 6px; display: inline-block; margin-right: 8px; }
+.int-card h4 { margin: 12px 0 4px; }
+.int-card select, .int-card textarea { width: 100%; box-sizing: border-box; margin: 6px 0; background: var(--navy-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px; font: inherit; }
+.int-status { display: inline-block; border-radius: 999px; font-size: 12px; font-weight: 700; padding: 2px 10px; }
+.int-needs-credentials { background: #3d2f00; color: #ffd75e; }
+.int-not-connected { background: #2a2f45; color: #c7cede; }
+.int-connected { background: #0c3d24; color: #7be3a8; }
+.int-error { background: #4d1212; color: #ff9d9d; }
+
 /* ---------- login ---------- */
 .login-view { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
 .login-card {

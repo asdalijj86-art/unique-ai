@@ -60,6 +60,15 @@ for the full justification.
   Microphone capture and hearing audio are UNTESTED in this VM (no
   mic/speakers); the socket flow is proven with pre-recorded audio.
 
+- The TOP BAR has a real Integrations panel (Phase 12): an
+  “Integrations” button opens a drawer with one card per service
+  (WhatsApp, Facebook, Instagram, TikTok, YouTube, Gmail, Drive,
+  Calendar) showing the honest status badge, the credentials each
+  needs, a “Test connection” button with the real result, read/search
+  controls, and draft → confirm controls for every send/publish/
+  delete. With no credentials configured all eight honestly report
+  “needs-credentials”. See `documentation/integrations.md`.
+
 ## Run it
 
 ```bash
