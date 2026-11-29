@@ -92,12 +92,19 @@ def login(
     settings: Settings | None = None,
     ip_address: str | None = None,
     user_agent: str | None = None,
+    device_id: str | None = None,
+    device_name: str | None = None,
 ) -> tuple[User, str]:
     """Verify credentials and create a session. Returns (user, raw token).
 
     On failure raises AuthError with a generic message (no user enumeration)
     and writes an audit entry. The raw token is returned once — only its
     hash is stored.
+
+    Phase 2 (Master Plan 2 v3, cloud base): ``device_id`` /
+    ``device_name`` tag the session with its device, so the owner can
+    list devices and revoke one device at a time (see
+    ``security/devices.py``). They are identifiers, not secrets.
     """
     settings = settings or get_settings()
     user = db.query(User).filter(User.username == username.strip()).first()
@@ -118,6 +125,9 @@ def login(
         expires_at=expiry_datetime(settings.session_expiry_hours),
         ip_address=ip_address,
         user_agent=user_agent,
+        device_id=(device_id or "")[:128] or None,
+        device_name=(device_name or "")[:128] or None,
+        last_seen_at=datetime.now(timezone.utc),
     )
     user.last_login_at = datetime.now(timezone.utc)
     db.add(session)
