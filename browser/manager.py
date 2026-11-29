@@ -54,6 +54,18 @@ case — the proxy re-signs TLS with its own CA, which Chromium cannot
 validate. On a normal network (no authenticated proxy) the relay is
 never started and certificate validation stays on. See
 ``browser/egress_relay.py`` and ``documentation/workspaces.md``.
+
+Phase 6 (Master Plan 2 v3, §6)
+-------------------------------
+On top of navigate/search/screenshot/close: ``read_page`` (visible
+text, capped), ``fill_form`` (a form is submitted ONLY with
+``confirm=True`` — a sensitive action needs owner approval),
+``download_file`` / ``attach_file`` (per-agent ``downloads/`` and
+``uploads/`` dirs under the profile dir), ``run_workflow`` (ordered
+steps, stops honestly on the first failure), ``share_results``
+(one agent's latest results + read summary into another agent's
+``shared_results``, bounded to the last 5). State and ``to_dict``
+carry the new bounded fields.
 """
 
 from __future__ import annotations
@@ -78,6 +90,12 @@ _MAX_QUERY_CHARS = 500
 _MAX_RESULTS = 10
 _MAX_LOG_ENTRIES = 200
 _MAX_SEARCH_HISTORY = 20
+# Phase 6 (Master Plan 2 v3, §6): read-page cap, sharing/download/upload bounds.
+_MAX_READ_CHARS = 8000
+_MAX_SHARED_RESULTS = 5
+_MAX_DOWNLOADS = 20
+_MAX_UPLOADS = 20
+_MAX_LAST_READ_PREVIEW = 500
 
 # Fragments that mark a page as a login gate (checked against the URL)
 # or a bot challenge (checked against the URL, title and page text).
@@ -247,7 +265,23 @@ class WorkspaceManager:
             "recovery_status": "ok",
             "screenshot_count": 0,
             "profile_dir": str(self.base_dir / agent),
+            # Phase 6 (v3 §6): shared results from other agents,
+            # downloaded / uploaded file names, last read-page summary.
+            "shared_results": [],
+            "downloads": [],
+            "uploads": [],
+            "last_read": {},
         }
+
+    def _downloads_dir(self, agent: str) -> Path:
+        path = self.base_dir / agent / "downloads"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _uploads_dir(self, agent: str) -> Path:
+        path = self.base_dir / agent / "uploads"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
 
     def _log(self, agent: str, message: str) -> None:
         with self._state_lock:
@@ -349,6 +383,292 @@ class WorkspaceManager:
             raise
         except Exception as exc:
             raise WorkspaceError(f"Close failed: {exc}") from exc
+
+    # -- Phase 6 (Master Plan 2 v3, §6) -----------------------------------
+    # Read pages, fill forms (submit only with explicit confirmation),
+    # download / upload files, run multi-step workflows, share results
+    # between agents. All browser work runs on the browser thread,
+    # following the existing patterns above.
+
+    def read_page(self, agent: str) -> dict:
+        """Visible text of the agent's current page (capped), + URL and
+        title. Opens the workspace (blank page) when never opened."""
+        agent = normalize_agent_name(agent)
+        try:
+            return self._submit(self._do_read_page, agent, timeout=90)
+        except WorkspaceError:
+            raise
+        except Exception as exc:
+            raise WorkspaceError(f"Read page failed: {exc}") from exc
+
+    def fill_form(
+        self,
+        agent: str,
+        fields: list[dict],
+        submit_selector: str | None = None,
+        confirm: bool = False,
+    ) -> dict:
+        """Fill form fields in the agent's current page.
+
+        ``fields`` is a list of ``{"selector": css, "value": str}``.
+        A submit button is clicked ONLY when ``confirm`` is True — a
+        form submit is a sensitive action (v3 §6: owner approval
+        before a sensitive action), so ``submit_selector`` without
+        ``confirm=True`` is a 400 at the API layer / a validation
+        error here, never a silent submit.
+        """
+        agent = normalize_agent_name(agent)
+        if not isinstance(fields, list) or not fields:
+            raise WorkspaceValidationError(
+                "fields must be a non-empty list of {selector, value}."
+            )
+        cleaned: list[tuple[str, str]] = []
+        for entry in fields:
+            if not isinstance(entry, dict):
+                raise WorkspaceValidationError(
+                    "Each field must be an object with selector and value."
+                )
+            selector = (entry.get("selector") or "").strip()
+            value = entry.get("value")
+            if not selector:
+                raise WorkspaceValidationError(
+                    "Each field needs a non-empty selector."
+                )
+            if not isinstance(value, str):
+                raise WorkspaceValidationError(
+                    "Each field value must be a string."
+                )
+            cleaned.append((selector, value))
+        submit = (submit_selector or "").strip() or None
+        if submit is not None and confirm is not True:
+            raise WorkspaceValidationError(
+                "Submitting a form requires explicit confirmation: "
+                "pass confirm=true."
+            )
+        try:
+            return self._submit(
+                self._do_fill, agent, cleaned, submit, bool(confirm), timeout=90
+            )
+        except WorkspaceError:
+            raise
+        except Exception as exc:
+            raise WorkspaceError(f"Fill form failed: {exc}") from exc
+
+    def download_file(
+        self, agent: str, url: str, filename: str | None = None
+    ) -> dict:
+        """Download ``url`` through the agent's browser into
+        ``<base_dir>/<agent>/downloads/``. Returns name/size/bytes."""
+        agent = normalize_agent_name(agent)
+        url = (url or "").strip()
+        if not url:
+            raise WorkspaceValidationError("URL must not be empty.")
+        if len(url) > _MAX_URL_CHARS:
+            raise WorkspaceValidationError("URL is too long.")
+        if not _is_http_url(url):
+            raise WorkspaceValidationError(
+                "URL must start with http:// or https://."
+            )
+        name = _safe_filename(filename) if filename is not None else None
+        try:
+            return self._submit(
+                self._do_download, agent, url, name, timeout=120
+            )
+        except WorkspaceError:
+            raise
+        except Exception as exc:
+            raise WorkspaceError(f"Download failed: {exc}") from exc
+
+    def attach_file(self, agent: str, selector: str, filename: str) -> dict:
+        """Attach a file the owner already uploaded into the agent's
+        ``uploads/`` dir to a ``<input type=file>`` on the current
+        page. The file must already exist there; otherwise an error."""
+        agent = normalize_agent_name(agent)
+        selector = (selector or "").strip()
+        if not selector:
+            raise WorkspaceValidationError("selector must not be empty.")
+        name = _safe_filename(filename)
+        path = self.base_dir / agent / "uploads" / name
+        if not path.is_file():
+            raise WorkspaceValidationError(
+                f"No uploaded file {name!r} in {agent}'s uploads "
+                "directory — upload it first."
+            )
+        try:
+            return self._submit(
+                self._do_attach, agent, selector, name, timeout=90
+            )
+        except WorkspaceError:
+            raise
+        except Exception as exc:
+            raise WorkspaceError(f"Attach file failed: {exc}") from exc
+
+    def register_upload(self, agent: str, filename: str) -> dict:
+        """Record an already-saved upload in the agent's state (called
+        by the API layer after it writes the file). The file must
+        exist in the agent's ``uploads/`` dir."""
+        agent = normalize_agent_name(agent)
+        name = _safe_filename(filename)
+        path = self.base_dir / agent / "uploads" / name
+        if not path.is_file():
+            raise WorkspaceValidationError(
+                f"No uploaded file {name!r} in {agent}'s uploads directory."
+            )
+        with self._state_lock:
+            state = self._states[agent]
+            if name not in state["uploads"]:
+                state["uploads"].append(name)
+            del state["uploads"][: -_MAX_UPLOADS]
+        self._log(agent, f"File uploaded: {name} ({path.stat().st_size} bytes).")
+        return {
+            "agent": agent,
+            "filename": name,
+            "size_bytes": path.stat().st_size,
+        }
+
+    def run_workflow(self, agent: str, steps: list[dict]) -> dict:
+        """Run ``steps`` sequentially in the agent's workspace.
+
+        Each step is ``{"action": "navigate"|"search"|"read"|"fill"|
+        "screenshot", ...params}``. Stops on the FIRST failure and
+        returns the step index + error — later steps are NOT run.
+        Returns per-step outcomes.
+        """
+        agent = normalize_agent_name(agent)
+        if not isinstance(steps, list) or not steps:
+            raise WorkspaceValidationError(
+                "steps must be a non-empty list."
+            )
+        for i, step in enumerate(steps):
+            if not isinstance(step, dict) or step.get("action") not in (
+                "navigate",
+                "search",
+                "read",
+                "fill",
+                "screenshot",
+            ):
+                raise WorkspaceValidationError(
+                    f"Step {i}: action must be one of navigate, search, "
+                    "read, fill, screenshot."
+                )
+        outcomes: list[dict] = []
+        for i, step in enumerate(steps):
+            action = step["action"]
+            try:
+                if action == "navigate":
+                    result = self.navigate(agent, step.get("url") or "")
+                    outcome = {"action": action, "status": "ok", **result}
+                elif action == "search":
+                    result = self.search(
+                        agent,
+                        step.get("query") or "",
+                        engine=step.get("engine"),
+                    )
+                    outcome = {"action": action, "status": "ok", **result}
+                elif action == "read":
+                    result = self.read_page(agent)
+                    outcome = {"action": action, "status": "ok", **result}
+                elif action == "fill":
+                    result = self.fill_form(
+                        agent,
+                        step.get("fields") or [],
+                        submit_selector=step.get("submit_selector"),
+                        confirm=bool(step.get("confirm", False)),
+                    )
+                    outcome = {"action": action, "status": "ok", **result}
+                else:  # screenshot
+                    png = self.screenshot(agent)
+                    outcome = {
+                        "action": action,
+                        "status": "ok",
+                        "size_bytes": len(png),
+                    }
+            except WorkspaceError as exc:
+                outcome = {
+                    "action": action,
+                    "status": "failed",
+                    "error": str(exc),
+                }
+                outcomes.append(outcome)
+                return {
+                    "agent": agent,
+                    "status": "failed",
+                    "steps": outcomes,
+                    "completed": i,
+                    "failed_step": i,
+                    "error": str(exc),
+                }
+            # A step that ran but met a gate / no results is also a
+            # failure — stop honestly instead of carrying on blind.
+            step_status = outcome.get("status")
+            if step_status in ("error", "challenge_detected", "login_required"):
+                failed = {
+                    "action": action,
+                    "status": "failed",
+                    "error": (
+                        outcome.get("last_error")
+                        or f"Step {i} ({action}) ended with status "
+                        f"{step_status}."
+                    ),
+                }
+                outcomes.append(failed)
+                return {
+                    "agent": agent,
+                    "status": "failed",
+                    "steps": outcomes,
+                    "completed": i,
+                    "failed_step": i,
+                    "error": failed["error"],
+                }
+            outcomes.append(outcome)
+        return {
+            "agent": agent,
+            "status": "done",
+            "steps": outcomes,
+            "completed": len(outcomes),
+            "failed_step": None,
+            "error": None,
+        }
+
+    def share_results(
+        self, agent: str, to_agent: str, note: str | None = None
+    ) -> dict:
+        """Copy the agent's latest search results + last read-page
+        summary into the target agent's state as ``shared_results``
+        (bounded to the last 5, with from_agent + timestamp). The
+        source keeps its own results. Unknown target → error."""
+        source = normalize_agent_name(agent)
+        target = normalize_agent_name(to_agent)
+        if source == target:
+            raise WorkspaceValidationError(
+                "An agent cannot share results with itself."
+            )
+        with self._state_lock:
+            source_state = copy.deepcopy(self._states[source])
+            entry = {
+                "from_agent": source,
+                "note": (note or "").strip(),
+                "at": _iso_now(),
+                "results": list(source_state["results"]),
+                "results_engine": source_state["results_engine"],
+                "last_read": dict(source_state["last_read"]),
+            }
+            target_state = self._states[target]
+            target_state["shared_results"].append(entry)
+            del target_state["shared_results"][: -_MAX_SHARED_RESULTS]
+            shared_count = len(target_state["shared_results"])
+        self._log(
+            source,
+            f"Shared {len(entry['results'])} result(s) with {target}.",
+        )
+        self._log(target, f"Received shared results from {source}.")
+        return {
+            "agent": target,
+            "from_agent": source,
+            "note": entry["note"],
+            "shared_results_count": shared_count,
+            "latest": entry,
+        }
 
     def close_all(self) -> None:
         """Close every open context (browser stays available)."""
@@ -719,6 +1039,197 @@ class WorkspaceManager:
         self._log(agent, f"Screenshot taken ({len(png)} bytes).")
         return png
 
+    # -- Phase 6 browser-thread work ----------------------------------------
+
+    def _do_read_page(self, agent: str) -> dict:
+        page = self._ensure_workspace(agent)
+        try:
+            text = page.evaluate(
+                "() => document.body ? "
+                "document.body.innerText.slice(0, 8000) : ''"
+            ) or ""
+        except Exception as exc:
+            raise WorkspaceError(f"Could not read the page: {exc}") from exc
+        context = self._contexts[agent]
+        self._refresh_tabs(agent, context, page)
+        gate = self._detect_gate(page)
+        summary = {
+            "url": page.url or "",
+            "title": page.title() or "",
+            "text": text,
+            "at": _iso_now(),
+        }
+        self._set(
+            agent,
+            status=gate or "ready",
+            last_read=summary,
+        )
+        self._log(
+            agent,
+            f"Read page {summary['title'] or summary['url']} "
+            f"({len(text)} chars).",
+        )
+        return {
+            "agent": agent,
+            "url": summary["url"],
+            "title": summary["title"],
+            "text": text,
+            "status": gate or "ready",
+        }
+
+    def _do_fill(
+        self,
+        agent: str,
+        fields: list[tuple[str, str]],
+        submit_selector: str | None,
+        confirm: bool,
+    ) -> dict:
+        from playwright.sync_api import Error as PlaywrightError
+
+        page = self._ensure_workspace(agent)
+        filled = 0
+        for selector, value in fields:
+            try:
+                found = page.evaluate(
+                    """([sel, val]) => {
+                        const el = document.querySelector(sel);
+                        if (!el) return false;
+                        el.focus();
+                        el.value = val;
+                        el.dispatchEvent(new Event('input', {bubbles: true}));
+                        el.dispatchEvent(new Event('change', {bubbles: true}));
+                        return true;
+                    }""",
+                    [selector, value],
+                )
+            except PlaywrightError as exc:
+                raise WorkspaceError(
+                    f"Could not fill {selector!r}: {exc}"
+                ) from exc
+            if not found:
+                raise WorkspaceError(
+                    f"Form field {selector!r} not found on the page."
+                )
+            filled += 1
+        submitted = False
+        if submit_selector is not None and confirm:
+            try:
+                page.click(submit_selector, timeout=10000)
+            except PlaywrightError as exc:
+                raise WorkspaceError(
+                    f"Could not click submit {submit_selector!r}: {exc}"
+                ) from exc
+            submitted = True
+            page.wait_for_timeout(500)
+        context = self._contexts[agent]
+        self._refresh_tabs(agent, context, page)
+        gate = self._detect_gate(page)
+        self._set(agent, status=gate or "ready")
+        self._log(
+            agent,
+            f"Filled {filled} field(s)"
+            + (" and submitted the form." if submitted else "."),
+        )
+        state = self._state_copy(agent)
+        return {
+            "agent": agent,
+            "url": state["current_url"],
+            "title": state["current_title"],
+            "filled": filled,
+            "submitted": submitted,
+            "status": gate or "ready",
+        }
+
+    def _do_download(
+        self, agent: str, url: str, filename: str | None
+    ) -> dict:
+        from playwright.sync_api import Error as PlaywrightError
+
+        page = self._ensure_workspace(agent)
+        downloads_dir = self._downloads_dir(agent)
+        self._log(agent, f"Downloading {url}")
+        try:
+            with page.expect_download(timeout=30000) as download_info:
+                # The anchor click is the browser's own download: a
+                # server that answers Content-Disposition: attachment
+                # triggers the download event; a plain page navigation
+                # does not.
+                page.evaluate(
+                    """(targetUrl) => {
+                        const a = document.createElement('a');
+                        a.href = targetUrl;
+                        a.setAttribute('download', '');
+                        document.body.appendChild(a);
+                        a.click();
+                        a.remove();
+                    }""",
+                    url,
+                )
+            download = download_info.value
+        except PlaywrightError as exc:
+            message = str(exc).splitlines()[0] if str(exc) else "download failed"
+            self._set(
+                agent,
+                status="error",
+                last_error=f"Download from {url} failed: {message}",
+            )
+            raise WorkspaceError(
+                f"Download from {url} did not start: {message}"
+            ) from exc
+        name = (
+            filename
+            if filename is not None
+            else _download_filename(download.suggested_filename)
+        )
+        target = downloads_dir / name
+        try:
+            download.save_as(str(target))
+        except PlaywrightError as exc:
+            raise WorkspaceError(
+                f"Could not save download {name!r}: {exc}"
+            ) from exc
+        size = target.stat().st_size
+        with self._state_lock:
+            state = self._states[agent]
+            if name not in state["downloads"]:
+                state["downloads"].append(name)
+            del state["downloads"][: -_MAX_DOWNLOADS]
+        self._log(agent, f"Downloaded {name} ({size} bytes).")
+        return {
+            "agent": agent,
+            "url": url,
+            "name": name,
+            "filename": name,
+            "size_bytes": size,
+            "path": str(target),
+        }
+
+    def _do_attach(
+        self, agent: str, selector: str, filename: str
+    ) -> dict:
+        from playwright.sync_api import Error as PlaywrightError
+
+        page = self._ensure_workspace(agent)
+        path = self.base_dir / agent / "uploads" / filename
+        if not path.is_file():
+            raise WorkspaceValidationError(
+                f"No uploaded file {filename!r} in {agent}'s uploads "
+                "directory — upload it first."
+            )
+        try:
+            page.set_input_files(selector, str(path))
+        except PlaywrightError as exc:
+            raise WorkspaceError(
+                f"Could not attach {filename!r} to {selector!r}: {exc}"
+            ) from exc
+        self._log(agent, f"Attached {filename} to {selector}.")
+        return {
+            "agent": agent,
+            "selector": selector,
+            "filename": filename,
+            "size_bytes": path.stat().st_size,
+        }
+
     def _do_close(self, agent: str) -> dict:
         context = self._contexts.pop(agent, None)
         self._pages.pop(agent, None)
@@ -782,7 +1293,39 @@ class WorkspaceManager:
             "recovery_status": state["recovery_status"],
             "screenshot_count": state["screenshot_count"],
             "profile_dir": state["profile_dir"],
+            # Phase 6 (v3 §6): shared results, downloads, uploads,
+            # last read-page summary — all bounded (see _fresh_state).
+            "shared_results": list(state["shared_results"])[-5:],
+            "downloads": list(state["downloads"]),
+            "uploads": list(state["uploads"]),
+            "last_read": dict(state["last_read"]),
         }
+
+
+def _safe_filename(name: str | None) -> str:
+    """A filename safe to use under an agent's downloads/uploads dir.
+
+    Rejects empty names, ``.`` / ``..``, absolute paths and any path
+    separator (no traversal out of the agent's own directory).
+    Raises :class:`WorkspaceValidationError` on a bad name.
+    """
+    cleaned = (name or "").strip()
+    if not cleaned or cleaned in (".", ".."):
+        raise WorkspaceValidationError("Filename must not be empty.")
+    if "/" in cleaned or "\\" in cleaned or "\x00" in cleaned:
+        raise WorkspaceValidationError(
+            f"Filename {cleaned!r} must not contain a path."
+        )
+    return cleaned
+
+
+def _download_filename(name: str | None) -> str:
+    """Lenient filename for a server-suggested download name: take the
+    basename, fall back to ``download`` when nothing usable remains."""
+    base = Path(name or "").name.strip()
+    if not base or base in (".", ".."):
+        return "download"
+    return base
 
 
 def _quote_query(query: str) -> str:
