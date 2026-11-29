@@ -82,6 +82,26 @@
         return res.blob();
       });
   }
+  /* Phase 6 (v3 §6): multipart upload into an agent's workspace
+     uploads folder. FormData — no JSON Content-Type header, the
+     browser sets the multipart boundary itself. */
+  function apiUpload(path, file) {
+    var form = new FormData();
+    form.append("file", file);
+    return fetch(path, {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + state.token },
+      body: form,
+    }).then(function (res) {
+      if (res.status === 401) { showLogin("Your session expired — please sign in again."); return null; }
+      if (!res.ok) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          throw new Error((data && data.detail) || ("Request failed: " + res.status));
+        });
+      }
+      return res.json();
+    });
+  }
   function downloadBlob(blob, filename) {
     var url = URL.createObjectURL(blob);
     var a = document.createElement("a");
@@ -1471,7 +1491,7 @@
             body.appendChild(btn);
           });
         });
-        phase3Note(body, "Full per-agent browser workspaces arrive in Phase 6 — the profile directory above is the Plan 1 workspace pattern this phase reuses and proves separate. Stopping an agent here is separate from the Master Lock (Security → Emergency Stop), which halts all agents at once.");
+        phase3Note(body, "Per-agent live browser workspaces are live since Phase 6 (v3 §6): each agent reads pages, fills forms (submit needs your confirmation), downloads and uploads files, runs multi-step web workflows, and shares results with other agents — all through its own Chromium profile above. Stopping an agent here is separate from the Master Lock (Security → Emergency Stop), which halts all agents at once.");
       }).catch(function (err) { drawerError(body, err); });
     });
   }
@@ -2104,7 +2124,7 @@
       status.textContent = "Loading workspace…";
       body.appendChild(status);
       function reload() {
-        api("/api/workspaces/" + agent).then(function (ws) {
+        api("/api/v1/agents/" + agent + "/workspace").then(function (ws) {
           if (!ws) return;
           body.innerHTML = "";
           kvRow(body, "Status", ws.status);
@@ -2112,6 +2132,31 @@
           kvRow(body, "Current URL", ws.current_url || "—");
           kvRow(body, "Current task", ws.current_task || "—");
           if (ws.last_error) kvRow(body, "Last error", ws.last_error);
+          if (ws.last_read && ws.last_read.text) {
+            var hRead = document.createElement("h3");
+            hRead.textContent = "Last read page — " + (ws.last_read.title || ws.last_read.url || "");
+            body.appendChild(hRead);
+            var preRead = document.createElement("pre");
+            preRead.className = "ws-log";
+            preRead.textContent = ws.last_read.text.slice(0, 2000);
+            body.appendChild(preRead);
+          }
+          if (ws.shared_results && ws.shared_results.length) {
+            var hShare = document.createElement("h3");
+            hShare.textContent = "Shared results from other agents (" + ws.shared_results.length + ")";
+            body.appendChild(hShare);
+            var ulShare = document.createElement("ul");
+            ws.shared_results.forEach(function (entry) {
+              var li = document.createElement("li");
+              li.textContent = "From " + entry.from_agent + (entry.note ? " — " + entry.note : "") + " (" + (entry.results || []).length + " result(s), via " + (entry.results_engine || "?") + ")";
+              ulShare.appendChild(li);
+            });
+            body.appendChild(ulShare);
+          }
+          if ((ws.downloads && ws.downloads.length) || (ws.uploads && ws.uploads.length)) {
+            kvRow(body, "Downloads", (ws.downloads || []).join(", ") || "—");
+            kvRow(body, "Uploads", (ws.uploads || []).join(", ") || "—");
+          }
           if (ws.tabs && ws.tabs.length) {
             var h = document.createElement("h3");
             h.textContent = "Open tabs (" + ws.tabs.length + ")";
@@ -2147,14 +2192,96 @@
           }
           // Navigate form (real page load in this agent's own browser)
           body.appendChild(formRow("Open a page", "URL, e.g. https://example.com", "Open page", function (value, msg) {
-            return api("/api/workspaces/" + agent + "/navigate", { method: "POST", body: { url: value } })
+            return api("/api/v1/agents/" + agent + "/workspace/navigate", { method: "POST", body: { url: value } })
               .then(function () { msg.textContent = "Page loading in " + agent + "’s workspace…"; reload(); });
           }));
           // Search form (real search in this agent's own browser)
           body.appendChild(formRow("Search the web", "Search query", "Search", function (value, msg) {
             msg.textContent = "Searching…";
-            return api("/api/workspaces/" + agent + "/search", { method: "POST", body: { query: value } })
+            return api("/api/v1/agents/" + agent + "/workspace/search", { method: "POST", body: { query: value } })
               .then(function (res) { msg.textContent = "Found " + res.result_count + " results via " + res.engine + "."; reload(); });
+          }));
+          // Read page (visible text of the current page)
+          var readRow = document.createElement("div");
+          readRow.className = "row";
+          var readBtn = document.createElement("button");
+          readBtn.className = "btn btn-small";
+          readBtn.type = "button";
+          readBtn.textContent = "Read current page";
+          var readMsg = document.createElement("p");
+          readMsg.className = "muted";
+          readMsg.setAttribute("role", "status");
+          readBtn.addEventListener("click", function () {
+            readBtn.disabled = true;
+            readMsg.textContent = "Reading…";
+            api("/api/v1/agents/" + agent + "/workspace/read", { method: "POST" })
+              .then(function (res) { readMsg.textContent = "Read " + (res.text || "").length + " characters from " + (res.title || res.url) + "."; reload(); })
+              .catch(function (err) { readMsg.textContent = "Failed: " + err.message; })
+              .finally(function () { readBtn.disabled = false; });
+          });
+          readRow.appendChild(readBtn);
+          body.appendChild(readRow);
+          body.appendChild(readMsg);
+          // Download form (a file into this agent's downloads folder)
+          body.appendChild(formRow("Download a file", "File URL, e.g. https://example.com/file.pdf", "Download", function (value, msg) {
+            msg.textContent = "Downloading…";
+            return api("/api/v1/agents/" + agent + "/workspace/download", { method: "POST", body: { url: value } })
+              .then(function (res) { msg.textContent = "Downloaded " + res.name + " (" + res.size_bytes + " bytes)."; reload(); });
+          }));
+          // Upload form (a file into this agent's uploads folder, for attach)
+          var upWrap = document.createElement("div");
+          var upH = document.createElement("h3");
+          upH.textContent = "Upload a file (max 10 MB)";
+          upWrap.appendChild(upH);
+          var upRow = document.createElement("div");
+          upRow.className = "row";
+          var upInput = document.createElement("input");
+          upInput.type = "file";
+          var upBtn = document.createElement("button");
+          upBtn.className = "btn btn-small";
+          upBtn.type = "button";
+          upBtn.textContent = "Upload";
+          var upMsg = document.createElement("p");
+          upMsg.className = "muted";
+          upMsg.setAttribute("role", "status");
+          upBtn.addEventListener("click", function () {
+            if (!upInput.files || !upInput.files[0]) { upMsg.textContent = "Choose a file first."; return; }
+            upBtn.disabled = true;
+            upMsg.textContent = "Uploading…";
+            apiUpload("/api/v1/agents/" + agent + "/workspace/upload", upInput.files[0])
+              .then(function (res) { upMsg.textContent = "Uploaded " + res.filename + " (" + res.size_bytes + " bytes)."; reload(); })
+              .catch(function (err) { upMsg.textContent = "Failed: " + err.message; })
+              .finally(function () { upBtn.disabled = false; });
+          });
+          upRow.appendChild(upInput);
+          upRow.appendChild(upBtn);
+          upWrap.appendChild(upRow);
+          upWrap.appendChild(upMsg);
+          body.appendChild(upWrap);
+          // Workflow form (ordered steps: navigate, search, read, screenshot)
+          body.appendChild(formRow("Run a web workflow", "Steps, e.g. navigate https://example.com | read | screenshot", "Run workflow", function (value, msg) {
+            msg.textContent = "Running workflow…";
+            var steps = value.split("|").map(function (part) {
+              var text = part.trim();
+              if (text.toLowerCase().indexOf("navigate ") === 0) return { action: "navigate", url: text.slice(9).trim() };
+              if (text.toLowerCase().indexOf("search ") === 0) return { action: "search", query: text.slice(7).trim() };
+              if (text.toLowerCase() === "read") return { action: "read" };
+              if (text.toLowerCase() === "screenshot") return { action: "screenshot" };
+              return { action: text };
+            });
+            return api("/api/v1/agents/" + agent + "/workspace/workflow", { method: "POST", body: { steps: steps } })
+              .then(function (res) {
+                msg.textContent = res.status === "done"
+                  ? "Workflow done: " + res.completed + "/" + res.steps.length + " steps."
+                  : "Workflow stopped at step " + (res.failed_step + 1) + ": " + (res.error || "failed");
+                reload();
+              });
+          }));
+          // Share results with another agent
+          body.appendChild(formRow("Share results with another agent", "Agent name, e.g. ORION", "Share", function (value, msg) {
+            msg.textContent = "Sharing…";
+            return api("/api/v1/agents/" + agent + "/workspace/share", { method: "POST", body: { to_agent: value } })
+              .then(function (res) { msg.textContent = "Shared with " + res.agent + " (" + res.shared_results_count + " shared set(s) there now)."; reload(); });
           }));
           // Assign a task (real agent task row, run by this agent)
           body.appendChild(formRow("Give " + agent + " a task", "Task title", "Assign task", function (value, msg) {
@@ -2170,7 +2297,7 @@
           shotBtn.addEventListener("click", function () {
             shotBtn.disabled = true;
             shotBtn.textContent = "Capturing…";
-            apiBlob("/api/workspaces/" + agent + "/screenshot").then(function (blob) {
+            apiBlob("/api/v1/agents/" + agent + "/workspace/screenshot").then(function (blob) {
               shotBtn.disabled = false;
               shotBtn.textContent = "Take screenshot";
               if (!blob) return;
@@ -2190,7 +2317,7 @@
           closeBtn.type = "button";
           closeBtn.textContent = "Close workspace";
           closeBtn.addEventListener("click", function () {
-            api("/api/workspaces/" + agent + "/close", { method: "POST" })
+            api("/api/v1/agents/" + agent + "/workspace/close", { method: "POST" })
               .then(function () { loadAgents(); reload(); })
               .catch(function (err) { alert("Close failed: " + err.message); });
           });
@@ -2199,7 +2326,7 @@
           body.appendChild(row);
           var phaseNote = document.createElement("p");
           phaseNote.className = "muted";
-          phaseNote.textContent = "Not yet built — comes in Phase 5: full multi-agent task execution with the Central Agent Controller (task routing, handoffs, progress). Task assignment here uses the Plan 1 task engine.";
+          phaseNote.textContent = "Phase 6 (v3 §6): live per-agent browser workspaces. Read, download, upload, workflow and share run through this agent's own Chromium profile. Filling a form never submits it without your explicit confirmation; the Controller's web steps also run through these workspaces and carry the real results back.";
           body.appendChild(phaseNote);
         }).catch(function (err) { drawerError(body, err); });
       }
@@ -2374,7 +2501,7 @@
   });
   $("closeWorkspacesBtn").addEventListener("click", function () {
     if (!window.confirm("Close all seven agent workspaces? Any open pages will be closed.")) return;
-    api("/api/workspaces/close-all", { method: "POST", body: { confirm: true } })
+    api("/api/v1/workspaces/close-all", { method: "POST", body: { confirm: true } })
       .then(function (res) {
         if (!res) return;
         $("quickControlMsg").textContent = "All workspaces closed (" + res.count + " were open).";
