@@ -1,9 +1,12 @@
 """Client secrets scan (Master Plan 2 v3, Phase 2 — cloud base: T-27).
 
 NO secret keys in the client — ever. This script scans the client
-code shipped to the browser (``frontend/app.js``, ``frontend/index.html``,
-``frontend/styles.css``) for anything that looks like a hardcoded
+code shipped to the browser for anything that looks like a hardcoded
 secret: API keys, provider tokens, passwords, or bearer tokens.
+Scanned files (Phase 3): ``frontend/app.js``, ``frontend/index.html``,
+``frontend/styles.css``, ``frontend/manifest.webmanifest`` and
+``frontend/sw.js``. Directories passed by mistake are skipped, not
+crashed on (Phase 3 fix for the Phase 2 IsADirectoryError wart).
 
 What is NOT flagged:
 - the login/register forms reading ``password`` from their own input
@@ -46,6 +49,8 @@ DEFAULT_FILES = (
     os.path.join(REPO, "frontend", "app.js"),
     os.path.join(REPO, "frontend", "index.html"),
     os.path.join(REPO, "frontend", "styles.css"),
+    os.path.join(REPO, "frontend", "manifest.webmanifest"),
+    os.path.join(REPO, "frontend", "sw.js"),
 )
 
 
@@ -54,6 +59,10 @@ def scan_files(paths: tuple[str, ...] = DEFAULT_FILES) -> list[dict]:
     {file, line, pattern}. Empty list = clean."""
     findings: list[dict] = []
     for path in paths:
+        if os.path.isdir(path):
+            # Directories are not scannable files (Phase 2 wart: this
+            # used to crash with IsADirectoryError). Skip, do not fail.
+            continue
         if not os.path.exists(path):
             continue
         with open(path, encoding="utf-8", errors="replace") as handle:

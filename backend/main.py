@@ -3538,6 +3538,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             media_type="text/css",
         )
 
+    # Phase 3 (Master Plan 2 v3, reordered phase 3: web app + PWA,
+    # Chromebook-first). The PWA manifest, the service worker and its
+    # icons, as explicit file routes — same pattern as above, still no
+    # StaticFiles mount. sw.js is served from the root so its scope
+    # covers the whole app (a worker under /vendor/ could not).
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    def dashboard_manifest():
+        return FileResponse(
+            os.path.join(_frontend_dir, "manifest.webmanifest"),
+            media_type="application/manifest+json",
+        )
+
+    @app.get("/sw.js", include_in_schema=False)
+    def dashboard_service_worker():
+        return FileResponse(
+            os.path.join(_frontend_dir, "sw.js"),
+            media_type="application/javascript",
+        )
+
+    @app.get("/icons/icon-192.png", include_in_schema=False)
+    def dashboard_icon_192():
+        return FileResponse(
+            os.path.join(_frontend_dir, "icons", "icon-192.png"),
+            media_type="image/png",
+        )
+
+    @app.get("/icons/icon-512.png", include_in_schema=False)
+    def dashboard_icon_512():
+        return FileResponse(
+            os.path.join(_frontend_dir, "icons", "icon-512.png"),
+            media_type="image/png",
+        )
+
     return app
 
 
