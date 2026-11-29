@@ -2787,9 +2787,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/controller/decompose")
     def controller_decompose_route(
         req: DecomposeRequest,
-        user: User = Depends(_current_user),
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        # _mutating_owner (not _current_user): decompose is a POST, and
+        # the Master Lock rule is mechanical — EVERY mutating route
+        # depends on it (enforced by
+        # tests/security/test_api_lock.py). While locked it 423s, like
+        # every other POST. It still writes nothing and runs nothing.
         controller = AgentController(db, user.id, settings=settings)
         try:
             return controller.decompose(req.request)
