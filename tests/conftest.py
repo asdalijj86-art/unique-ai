@@ -17,6 +17,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 os.environ["UNIQUE_AI_SECRET_KEY"] = Fernet.generate_key().decode()
 
+from security.memory_encryption import generate_memory_key
+
+# Fresh AES-256 memory key per test session (security audit fix,
+# Defect 1) — no real key is ever used in tests.
+os.environ["UNIQUE_AI_MEMORY_KEY"] = generate_memory_key()
+os.environ.pop("UNIQUE_AI_MEMORY_PREVIOUS_KEY", None)
+
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker

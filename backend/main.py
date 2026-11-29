@@ -954,6 +954,18 @@ def _memory_error_to_http(exc: Exception) -> HTTPException:
         return HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
         )
+    # Security audit fix (Defect 1): a missing/invalid memory key or a
+    # tampered ciphertext fails loudly (503, safe message — never the
+    # content or the key), never as silent empty data.
+    from security.memory_encryption import (
+        MemoryEncryptionError,
+        MemoryKeyMissingError,
+    )
+
+    if isinstance(exc, (MemoryKeyMissingError, MemoryEncryptionError)):
+        return HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        )
     return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
@@ -1134,6 +1146,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.workspace_manager = workspace_manager
     app.state.integration_service = integration_service
+
+    # Security audit fix (Defect 1): a missing/invalid memory key or a
+    # tampered memory ciphertext fails loudly with 503 (safe message —
+    # never memory content or key material), never as silent empty
+    # data, wherever in the request it surfaces (routes that only
+    # catch MemoryValidationError would otherwise return a bare 500).
+    from security.memory_encryption import (
+        MemoryEncryptionError as _MemoryEncryptionError,
+    )
+    from security.memory_encryption import (
+        MemoryKeyMissingError as _MemoryKeyMissingError,
+    )
+
+    @app.exception_handler(_MemoryKeyMissingError)
+    @app.exception_handler(_MemoryEncryptionError)
+    async def _memory_encryption_error_handler(request, exc):
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": str(exc)},
+        )
 
     @app.get("/health")
     def health(db: SASession = Depends(get_db)):

@@ -50,6 +50,18 @@ merges (skips exact duplicates, upserts preferences) or replaces
 (wipes the user's memory tables first, preserving only the
 ``active_persona`` preference) — deterministically, and it reports
 ``imported`` / ``skipped`` counts per section.
+
+Encryption at rest (security audit fix, Defect 1)
+-------------------------------------------------
+Long-term memory content is stored AES-256-GCM-encrypted in the
+``memories`` table (``database/models.py`` ``EncryptedMemoryText``):
+the database holds ciphertext only; the application layer always sees
+plaintext, so search, recall, export and chat work exactly as before.
+The key comes only from ``UNIQUE_AI_MEMORY_KEY``; a missing key fails
+loudly instead of storing plaintext. API secrets stay Fernet-encrypted
+(``security/secrets.py``) — the two mechanisms are deliberately
+separate. Legacy plaintext rows stay readable until
+``memory/migration.py`` encrypts them.
 """
 
 from __future__ import annotations
@@ -943,18 +955,26 @@ def import_memory(
         title = (item.get("title") or "").strip()[:256]
         old_project_id = item.get("project_id")
         new_project_id = project_id_map.get(old_project_id) if old_project_id else None
-        duplicate = (
+        # Dedup CANNOT compare ciphertext in SQL: every encryption uses
+        # a fresh random nonce, so the same plaintext encrypts to a
+        # different token each time (and an equality filter would never
+        # match). Compare decrypted content in Python instead — the ORM
+        # decrypts Memory.content on load (AES-GCM, audit fix Defect 1).
+        duplicate = None
+        for candidate in (
             db.query(Memory)
             .filter(
                 Memory.user_id == user_id,
                 Memory.persona == persona,
                 Memory.kind == kind,
                 Memory.title == title,
-                Memory.content == content,
                 Memory.project_id == new_project_id,
             )
-            .first()
-        )
+            .all()
+        ):
+            if candidate.content == content:
+                duplicate = candidate
+                break
         if duplicate is not None:
             _skip("memories", f"duplicate of memory {duplicate.id}")
             continue

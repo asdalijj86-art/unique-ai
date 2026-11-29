@@ -32,9 +32,65 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    TypeDecorator,
     UniqueConstraint,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class EncryptedMemoryText(TypeDecorator):
+    """``Memory.content`` at rest: AES-256-GCM ciphertext in the DB,
+    plaintext only in the application layer (security audit fix,
+    Defect 1 — see ``security/memory_encryption.py``).
+
+    - ``process_bind_param`` encrypts on every write (fresh random
+      nonce per write, so identical plaintexts differ in the DB). A
+      value that is already a ciphertext is stored as-is, so a
+      re-save never double-encrypts.
+    - ``process_result_value`` decrypts on every read. A legacy
+      plaintext row (written before the fix, not yet migrated) passes
+      through readable — that is the partially-migrated state; the
+      migration (``memory/migration.py``) encrypts those rows.
+    - A missing/invalid key fails LOUDLY (``MemoryKeyMissingError`` /
+      ``MemoryEncryptionError``) — never silent plaintext storage,
+      never silently empty data. No memory content or key material is
+      ever logged here.
+    - The column type stays ``Text`` in the database, so no schema
+      migration is needed; only the stored values change.
+    - Only ``Memory.content`` uses this type. Conversation messages,
+      agent tasks and every other table are out of scope and stay
+      plaintext, per the fix spec.
+    """
+
+    impl = Text
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        # Local import: a top-level import would be circular
+        # (security/__init__ imports security.auth, which imports
+        # database.models). By call time the packages are loaded.
+        from security.memory_encryption import (
+            MemoryEncryptionError,
+            encrypt_memory,
+            is_encrypted,
+        )
+
+        if not isinstance(value, str):
+            raise MemoryEncryptionError("Memory content must be a string.")
+        if value == "" or is_encrypted(value):
+            return value
+        return encrypt_memory(value)
+
+    def process_result_value(self, value, dialect):
+        if value is None or value == "":
+            return value or ""
+        from security.memory_encryption import decrypt_memory, is_encrypted
+
+        if not is_encrypted(value):
+            return value  # legacy plaintext row, not yet migrated
+        return decrypt_memory(value)
 
 
 def _utcnow() -> datetime:
@@ -103,9 +159,12 @@ class Memory(Base, TimestampMixin):
     ``persona`` is ``"unique"``, ``"unica"`` or ``"shared"`` (Phase 5:
     shared rows are visible to both personas); ``kind`` is a long-term
     kind (``note`` / ``learning`` / ``preference`` / ``fact``) or the
-    legacy Phase 2 ``"short_term"`` / ``"long_term"``. Content is stored
-    as text; encrypted-at-rest handling for sensitive memories is a
-    Phase 5 concern (backups are Fernet-encrypted — see memory/service.py).
+    legacy Phase 2 ``"short_term"`` / ``"long_term"``. ``content`` is
+    stored AES-256-GCM-encrypted at rest (``EncryptedMemoryText``,
+    security audit fix Defect 1): the database holds ciphertext only,
+    the application layer always sees plaintext, and legacy plaintext
+    rows stay readable until the migration encrypts them. Backups are
+    Fernet-encrypted — see memory/service.py.
     """
 
     __tablename__ = "memories"
@@ -115,7 +174,7 @@ class Memory(Base, TimestampMixin):
     persona: Mapped[str] = mapped_column(String(16), nullable=False, default="unica")
     kind: Mapped[str] = mapped_column(String(16), nullable=False, default="short_term")
     title: Mapped[str] = mapped_column(String(256), nullable=False, default="")
-    content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    content: Mapped[str] = mapped_column(EncryptedMemoryText, nullable=False, default="")
     # Optional link to a project (Phase 5 project memory). NULL = not
     # attached to any project. Added in Phase 5; databases created before
     # it gain the column via the lightweight migration in init_db().

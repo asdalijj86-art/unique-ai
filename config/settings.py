@@ -30,6 +30,11 @@ class Settings:
     # Fernet key (base64 urlsafe 32-byte key) for encrypting stored secrets.
     # Generate one with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
     secret_key: str = os.environ.get("UNIQUE_AI_SECRET_KEY", "")
+    # AES-256 key (base64-encoded 32 bytes) for encrypting long-term
+    # memory at rest (security audit fix, Defect 1). Generate one with:
+    # python -c "from security.memory_encryption import generate_memory_key; print(generate_memory_key())"
+    memory_key: str = os.environ.get("UNIQUE_AI_MEMORY_KEY", "")
+    memory_key_configured: bool = field(default_factory=lambda: bool(os.environ.get("UNIQUE_AI_MEMORY_KEY", "")))
     # Session lifetime in hours.
     session_expiry_hours: int = int(os.environ.get("UNIQUE_AI_SESSION_HOURS", "72"))
     host: str = os.environ.get("UNIQUE_AI_HOST", "127.0.0.1")
