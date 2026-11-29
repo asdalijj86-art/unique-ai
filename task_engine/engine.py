@@ -184,6 +184,7 @@ class TaskEngine:
         user_id: int,
         brain=None,
         settings=None,
+        workspace_manager=None,
     ) -> None:
         self.db = db
         self.user_id = user_id
@@ -194,7 +195,19 @@ class TaskEngine:
         # module never imports core_brain.brain at import time.
         self._brain = brain
         self._settings = settings
-        self._agents = AgentService(db, user_id, brain=brain, settings=settings)
+        # Phase 6 (Master Plan 2 v3, §6): the optional workspace
+        # manager is threaded into the engine's own AgentService, so
+        # a web subtask ALSO runs a live search through the agent's
+        # own real browser workspace (see _run_once). Without one,
+        # behaviour is exactly Phase 5: brain only.
+        self._workspace_manager = workspace_manager
+        self._agents = AgentService(
+            db,
+            user_id,
+            brain=brain,
+            settings=settings,
+            workspace_manager=workspace_manager,
+        )
 
     # -- workload-aware assignment ----------------------------------------
 
@@ -579,6 +592,19 @@ class TaskEngine:
                     f"(distributed task {row.distributed_task_id})."
                 ),
             )
+            # Phase 6 (v3 §6): a web subtask ALSO carries the real
+            # live workspace search results — the same append
+            # AgentService.create_task does, reused here rather than
+            # duplicated. A workspace failure is recorded honestly by
+            # that helper and never fakes the done state (the brain
+            # did answer).
+            if self._workspace_manager is not None:
+                capability = (
+                    _capability_from_payload(row.payload)
+                    or get_agent(row.agent_name).specialty_capability
+                )
+                if capability in ("web_search", "research"):
+                    self._agents._append_live_web_results(row, capability)
             return None
         except Exception as exc:  # BrainError (all providers failed) etc.
             error = str(exc)

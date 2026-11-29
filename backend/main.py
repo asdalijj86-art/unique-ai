@@ -2795,7 +2795,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # depends on it (enforced by
         # tests/security/test_api_lock.py). While locked it 423s, like
         # every other POST. It still writes nothing and runs nothing.
-        controller = AgentController(db, user.id, settings=settings)
+        controller = AgentController(db, user.id, settings=settings, workspace_manager=workspace_manager)
         try:
             return controller.decompose(req.request)
         except ControllerValidationError as exc:
@@ -2824,7 +2824,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # engine enforces per-subtask permissions itself (and the
         # Master Lock, via _mutating_owner above).
         _agent_permission(request, db, user, "tasks", "submit a controller task")
-        controller = AgentController(db, user.id, settings=settings)
+        controller = AgentController(db, user.id, settings=settings, workspace_manager=workspace_manager)
         try:
             return ControllerTaskResponse(
                 **controller.submit(
@@ -2857,7 +2857,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user: User = Depends(_current_user),
         db: SASession = Depends(get_db),
     ):
-        controller = AgentController(db, user.id, settings=settings)
+        controller = AgentController(db, user.id, settings=settings, workspace_manager=workspace_manager)
         return [
             ControllerTaskResponse(**entry)
             for entry in controller.list_tasks(limit=limit)
@@ -2869,7 +2869,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user: User = Depends(_current_user),
         db: SASession = Depends(get_db),
     ):
-        controller = AgentController(db, user.id, settings=settings)
+        controller = AgentController(db, user.id, settings=settings, workspace_manager=workspace_manager)
         try:
             return ControllerTaskResponse(**controller.get_task(task_id))
         except ControllerNotFound as exc:
@@ -2884,7 +2884,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user: User = Depends(_current_user),
         db: SASession = Depends(get_db),
     ):
-        controller = AgentController(db, user.id, settings=settings)
+        controller = AgentController(db, user.id, settings=settings, workspace_manager=workspace_manager)
         return [
             HandoffResponse(**entry)
             for entry in controller.handoffs(task_id=task_id, limit=limit)
@@ -2952,7 +2952,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db: SASession = Depends(get_db),
     ):
         _reject_agent_context(request, db, user, "restore interrupted tasks")
-        controller = AgentController(db, user.id, settings=settings)
+        controller = AgentController(db, user.id, settings=settings, workspace_manager=workspace_manager)
         return controller.restore()
 
     # --- Core Brain (Phase 3, plan §8) -----------------------------------

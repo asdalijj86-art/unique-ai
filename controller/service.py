@@ -39,6 +39,13 @@ that already does it, and adds the v3 §5 duties on top:
   is reassigned, a failed dependency is skipped honestly, and the
   parent finishes ``partially_failed`` with the finished parts still
   delivered. Other tasks and agents are untouched.
+- **Phase 6 (Master Plan 2 v3, §6): live browser workspaces** — the
+  Controller is constructed with the app's workspace manager, which
+  it threads into the task engine: a web subtask (``web_search`` /
+  ``research``) appends the agent's REAL live workspace search
+  results to its result, so the combined answer carries real
+  result titles/URLs. A workspace failure is recorded honestly and
+  never fakes the subtask's ``done`` state.
 - **Cooperation + handoff trace** — every handoff (manual reassign
   and automatic retry-reassign) is written to the audit log with
   from → to agents and the reason, and is readable through
@@ -365,12 +372,24 @@ class AgentController:
         user_id: int,
         brain=None,
         settings=None,
+        workspace_manager=None,
     ) -> None:
         self.db = db
         self.user_id = user_id
         self._brain = brain
         self._settings = settings
-        self._engine = TaskEngine(db, user_id, brain=brain, settings=settings)
+        # Phase 6 (v3 §6): the workspace manager is threaded into the
+        # engine, so a Controller web subtask carries the real live
+        # workspace search results in its combined answer. Without
+        # one, the Controller runs exactly as in Phase 5 (brain only).
+        self._workspace_manager = workspace_manager
+        self._engine = TaskEngine(
+            db,
+            user_id,
+            brain=brain,
+            settings=settings,
+            workspace_manager=workspace_manager,
+        )
 
     # -- routing ------------------------------------------------------------
 
