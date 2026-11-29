@@ -86,6 +86,8 @@ in this VM.
 
 | Variable | Default | Required? | What it does |
 |---|---|---|---|
+| `UNIQUE_AI_MEMORY_KEY` | — | **Yes** | AES-256 key (base64, 32 bytes) for encrypting long-term memory at rest (audit fix, Defect 1). Generate with `python -c "from security.memory_encryption import generate_memory_key; print(generate_memory_key())"`. Without it the app cannot store or read memories — it fails loudly instead of storing plaintext. |
+| `UNIQUE_AI_MEMORY_PREVIOUS_KEY` | — | No | The OLD memory key during rotation: set it when changing `UNIQUE_AI_MEMORY_KEY`, re-encrypt, verify, then remove it. See `documentation/security.md` (Key Management). |
 | `UNIQUE_AI_RP_ID` | `localhost` | No | WebAuthn relying-party id: the hostname the authenticator binds the key to. `localhost` is correct for the desktop app. |
 | `UNIQUE_AI_ALLOWED_ORIGINS` | `http://localhost:5000,http://127.0.0.1:5000,http://localhost:8000,http://127.0.0.1:8000` | No | Allowed origins for the WebAuthn ceremony — a ceremony from any other origin is refused (anti-phishing). If the app runs on a different port, add that origin here. |
 

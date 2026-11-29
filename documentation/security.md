@@ -1,8 +1,13 @@
 # Security + Master Lock (Master Plan 1, Phase 13, plan §12)
 
 Everything in this document is implemented and tested — see
-`tests/test_security.py` (29 tests) and `scripts/verify_security.py`
-(51 live behaviour/render checks, all passing).
+`tests/test_security.py` (29 tests), `tests/security/` (29 further
+tests: `test_memory_encryption.py`, `test_memory_migration.py`,
+`test_memory_integrity.py`, `test_api_lock.py`), and
+`scripts/verify_security.py` (51 live behaviour/render checks, all
+passing). The security audit fix (Defect 1: AES-256-GCM memory
+encryption; Defect 2: API Lock through Master Lock) is documented in
+"Memory encryption" and "API Lock" below.
 
 ## Threat model, in plain terms
 
@@ -21,9 +26,12 @@ it defends against are:
    attempt is refused (403) and written to the audit trail.
 3. **A stolen database file.** Session tokens are stored as SHA-256
    hashes only (Phase 2); secrets are Fernet-encrypted with a key
-   that lives only in the environment (Phase 2); WebAuthn private
-   keys never leave the authenticator. A database dump alone lets
-   nobody log in, decrypt a secret, or pass a biometric check.
+   that lives only in the environment (Phase 2); long-term memory
+   content is AES-256-GCM-encrypted with a key that lives only in
+   the environment (audit fix, Defect 1 — the database holds
+   ciphertext only); WebAuthn private keys never leave the
+   authenticator. A database dump alone lets nobody log in, decrypt
+   a secret, read a memory, or pass a biometric check.
 4. **A mistake — the owner's own.** Destructive actions need an
    explicit confirmation (`confirm: true`, and a `window.confirm` in
    the dashboard), and a restore needs the backup's own id as well.
@@ -42,7 +50,8 @@ app cannot see those, and it does not claim to.
 | Control | Where it is enforced |
 |---|---|
 | Owner-only endpoints | `_current_owner` dependency in `backend/main.py` (401 no token, 403 non-owner) |
-| Master Lock (423) | `_mutating_owner` dependency on every mutating route; `security/lock.py` `require_unlocked()` inside `AgentService.create_task`, `run_web_search` and `TaskEngine.distribute`; the voice WebSocket closes with code 4423 while locked |
+| Master Lock (423) | `_mutating_owner` dependency on every mutating route; `security/lock.py` `require_unlocked()` inside `AgentService.create_task`, `run_web_search` and `TaskEngine.distribute`; the voice WebSocket closes with code 4423 while locked. This IS the API Lock — see "API Lock (Implemented through Master Lock)" below; there is no separate `api_lock` module. |
+| Memory encryption (AES-GCM) | `security/memory_encryption.py` + `EncryptedMemoryText` in `database/models.py` — ciphertext in the DB, plaintext only in the app; see "Memory encryption" below |
 | Agent permissions | `security/permissions.py` — checked in `AgentService.create_task` / `run_web_search`, in `TaskEngine` (per-subtask, with reassign to a permitted agent), in the workspace navigate/search routes (the workspace's agent), and in integration draft/confirm (agent context) |
 | Agent-context ban | `_reject_agent_context` / `_agent_permission` in `backend/main.py` — any request carrying an `X-Agent-Name` header is refused (403 + `security.agent_refused` audit row) on every `/api/security/*` endpoint, persona switch, settings, and chat |
 | Confirmation | `confirm: true` required on: memory delete (`?confirm=true`), conversation delete, workspace close-all, permission changes, emergency stop, unlock, backup restore (plus the backup's `backup_id`), biometric credential removal |
@@ -83,7 +92,8 @@ Every sensitive action writes one row to `audit_logs`:
   `auth.logout` (Phase 2)
 - `persona_switch` (Phase 4)
 - `memory.create/update/delete`, `memory.conversation_delete`,
-  `memory.import`, `memory.export`, `memory.backup` (Phases 5, 13)
+  `memory.import`, `memory.export`, `memory.backup`,
+  `memory.encryption_migrated` (Phases 5, 13; audit fix)
 - `agent.task_create/complete/fail/reassign`,
   `task_engine.distribute/subtask_complete/subtask_fail/subtask_reassign/complete`
   (Phases 6–7)
@@ -124,6 +134,169 @@ never deleted by the app — there is no delete endpoint for them.
   it never restores integration credentials — re-add those as
   environment variables. Both backup creation and restore are
   audited.
+
+## Memory encryption (AES-256-GCM) — security audit fix, Defect 1
+
+The original security order was "Encrypted Memory (AES-GCM)" +
+"API Lock". The first half was NOT met before this fix: API keys
+were Fernet-encrypted (`security/secrets.py`, correct for secrets),
+but `memories.content` was plaintext in the database — readable in
+any database dump — and backup encryption did not encrypt live
+database memory. This section is the fix, implemented as Route (A):
+real AES-GCM memory encryption, not a documentation change.
+
+### Memory Encryption
+
+Long-term memory content is encrypted with **AES-256-GCM**
+(`AESGCM` from Python's `cryptography` library) and stored as a
+versioned token in the `memories` table:
+
+```
+mem-v1:<base64url nonce, 12 bytes>:<base64url ciphertext + auth tag>
+```
+
+- A fresh unique secure-random nonce is generated for **every**
+  encryption and never reused — two identical memories encrypt to
+  different ciphertexts.
+- Encryption happens on save and decryption only in the authorized
+  application layer (`EncryptedMemoryText` in `database/models.py`):
+  the database holds ciphertext only; AI chat, memory search,
+  recall and every related feature see readable text exactly as
+  before, and the user sees readable text normally.
+- Search is decrypt-then-match inside the memory service
+  (`memory/service.py`): rows are decrypted by the ORM on load and
+  ranked with the existing scoring (title hit 3, content hit 1).
+  Decrypted memory is not cached unnecessarily.
+- Memory content is never logged, and never appears in error
+  messages or API responses.
+
+### Secrets Encryption
+
+API keys and other secrets stay **Fernet**-encrypted
+(`security/secrets.py`, unchanged). The split is deliberate and
+documented:
+
+| Data | Mechanism |
+|---|---|
+| Long-term memory (`memories.content`) | AES-256-GCM (`security/memory_encryption.py`) |
+| API keys / secrets | Fernet (`security/secrets.py`) |
+
+Fernet secrets are NOT converted to AES-GCM — that would need a
+separate formal migration.
+
+### Key Management
+
+- The master key NEVER lives in the database. It comes ONLY from
+  the environment variable `UNIQUE_AI_MEMORY_KEY` — a
+  base64-encoded 32-byte key (AES-256). Generate one with:
+  `python -c "from security.memory_encryption import generate_memory_key; print(generate_memory_key())"`
+  and put it in `.env` (gitignored) as
+  `UNIQUE_AI_MEMORY_KEY=<key>`. Also documented in `.env.example`
+  and `documentation/configuration.md`.
+- The key is never committed to git, never written to a file by the
+  code, never put in logs, error messages or API responses, and
+  production access is limited to the server environment.
+- NO silent fallback to plaintext: when the key is missing or
+  invalid, writes raise `MemoryKeyMissingError` and reads of
+  encrypted rows raise `MemoryEncryptionError` (HTTP 503 with a
+  safe message) — the app fails loudly instead of storing plaintext
+  or showing empty data.
+- Rotation-ready: `UNIQUE_AI_MEMORY_PREVIOUS_KEY` (optional, same
+  format) is tried as a decryption fallback, so changing the key
+  must not lose data — read with the old key, re-encrypt with the
+  new key (`memory/migration.py: rekey_memories`). Procedure:
+  1. set `UNIQUE_AI_MEMORY_KEY` to the new key and
+     `UNIQUE_AI_MEMORY_PREVIOUS_KEY` to the old key;
+  2. run the rekey (reads with the old key, writes with the new);
+  3. verify every row decrypts under the new key alone, then remove
+     the previous-key variable.
+- Lost key: WITHOUT the key, encrypted memory CANNOT be recovered.
+  There is no back door. Recovery is: restore from the
+  pre-migration backup (Fernet-encrypted, taken before the
+  migration — see "Migration" below), which holds the plaintext
+  export; or, for rows written after the migration, there is no
+  recovery — keep the key safe.
+
+### Integrity Protection
+
+- Authentication is AES-GCM itself: any tampering with the
+  ciphertext OR the auth tag makes decryption fail
+  (`InvalidTag` → `MemoryEncryptionError`).
+- An unknown encryption version (e.g. a future `mem-v2:` token the
+  code does not know) is rejected safely — never decrypted as if it
+  were a known format.
+- On encrypt/decrypt failure the app never silently shows empty
+  data and never stores plaintext.
+
+### Migration
+
+`memory/migration.py` + `scripts/migrate_memory_encryption.py`:
+
+1. **Backup first**, using the existing backup service
+   (`make_backup` — Fernet-encrypted when `UNIQUE_AI_SECRET_KEY`
+   is set). One backup file per user is written before any row is
+   touched; the migration refuses to run without a key at all.
+2. Every old plaintext `memories.content` row is identified by a
+   raw-SQL scan (bypassing the ORM, which would hide the
+   plaintext/ciphertext distinction) and encrypted in place with
+   AES-GCM. Only the `content` value changes — id, relations,
+   dates, owner and metadata are preserved.
+3. **Idempotent**: already-encrypted rows are recognised by their
+   `mem-v1:` prefix and left untouched; re-running the migration
+   never corrupts them.
+4. Per-record success/failure is recorded; one bad row never
+   aborts the rest. The system recognises a partially-migrated
+   state at all times: legacy plaintext rows stay readable through
+   the ORM until they are migrated.
+5. After migration, a raw scan verifies **ZERO plaintext memory
+   records remain**.
+6. **Rollback**: restore the memories section from the
+   pre-migration backup file
+   (`rollback_memories_from_backup` — memories only; conversations,
+   preferences, projects and tasks are untouched).
+
+Run it with:
+` .venv/bin/python scripts/migrate_memory_encryption.py [--user-id N] [--backup-dir DIR]`
+(`--scan-only` reports the raw scan without migrating; exit code 0
+only when zero plaintext rows remain and no row failed).
+
+Out of scope, deliberately: conversation messages
+(`conversation_messages.content`) are NOT part of this fix and stay
+plaintext, as are agent tasks and every other table — memory only.
+
+Tests: `tests/security/test_memory_encryption.py` (checks 1–7),
+`tests/security/test_memory_migration.py` (checks 8–10 + backup,
+rollback, rekey), `tests/security/test_memory_integrity.py` (checks
+11–15). All 15 spec checks pass.
+
+## API Lock (Implemented through Master Lock) — audit fix, Defect 2
+
+The original security order was "API Lock". No separate `api_lock`
+implementation exists — and none was built. The Master Lock
+(`security/lock.py`: `lock_app` / `unlock_app` /
+`require_unlocked`) IS the working mechanism, so the fix is name +
+docs + audit, NOT a parallel system:
+
+- **Master Lock is the central emergency-stop mechanism and acts as
+  the API Lock.** While it is on, protected mutations return HTTP
+  423; unlocking restores authorized operations. No separate
+  `api_lock` module is required.
+- **Audit** (verified by `tests/security/test_api_lock.py`, route
+  introspection + a 25-call live sweep): every mutating route in the
+  app depends on `_mutating_owner` (the Master Lock guard), except
+  the explicitly exempt set — authentication (`/api/auth/*`, which
+  must work while locked or the owner could never log in to unlock),
+  the lock controls themselves (`emergency-stop` / `unlock`), and
+  biometric verification (`authenticate begin/complete`, which
+  verifies rather than changing state). Lock state is checked
+  server-side on every request, not only in the frontend — a direct
+  API call with no frontend involved is refused with 423 while
+  locked. Read-only APIs behave per the current security policy
+  (reads still work while locked).
+- **Naming**: throughout the docs and the dashboard it is referred
+  to as "Master Lock (API Lock)". It is marked Implemented because
+  all protected-endpoint tests pass.
+- `security/lock.py` is UNCHANGED by this fix.
 
 ## Master Lock / global emergency stop
 
@@ -221,13 +394,26 @@ on, 409 (integrations only, unchanged).
 - `security/permissions.py` — permission set, capability map,
   storage, enforcement helpers
 - `security/lock.py` — Master Lock state (preferences-backed) + audit
+  — this IS the API Lock (see "API Lock (Implemented through Master
+  Lock)" above); no separate `api_lock` module exists or is needed
+- `security/memory_encryption.py` — AES-256-GCM memory encryption
+  (`encrypt_memory` / `decrypt_memory` / `is_encrypted` /
+  `get_encryption_version`, key from `UNIQUE_AI_MEMORY_KEY` only)
 - `security/backup.py` — full-app backup/restore envelopes
 - `security/webauthn.py` — WebAuthn ceremonies + minimal CBOR codec
 - `database/models.py` — `AgentPermission`, `WebAuthnCredential`
-  (created by `init_db`/`create_all`; no migration needed)
+  (created by `init_db`/`create_all`; no migration needed),
+  `EncryptedMemoryText` on `Memory.content` (ciphertext at rest; the
+  column stays `Text`, so no schema migration is needed)
+- `memory/migration.py` + `scripts/migrate_memory_encryption.py` —
+  backup-first, idempotent plaintext→AES-GCM migration, raw-scan
+  verification of zero plaintext, memories-only rollback, rekey
+- `memory/service.py` — import dedup compares decrypted content in
+  Python (ciphertext cannot be equality-compared); commits unwrap
+  SQLAlchemy's `StatementError` back to the clean memory error
 - `backend/main.py` — `/api/security/*`, lock guard
   (`_mutating_owner`), agent-context guards, confirmation gates,
-  audit call sites
+  audit call sites; memory key/tamper errors map to HTTP 503
 - `frontend/app.js` / `index.html` / `styles.css` — Security drawer
   (Master Lock button, audit trail, backup/restore, permissions
   matrix, biometric status), lock banner, close-all via the new

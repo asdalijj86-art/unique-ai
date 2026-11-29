@@ -31,7 +31,7 @@ it is (see "What is NOT migrated" below).
 | Kind | Table | Notes |
 |---|---|---|
 | Short-term memory | `conversation_messages` | The recent turns of a conversation. The brain already persists every turn as a user + assistant message; `MemoryService.recent_context(conversation_id, turns=6)` reads the last 6 turns back. No duplicate short-term rows are written. |
-| Long-term memory | `memories` | `kind` = `note` / `learning` / `preference` / `fact` (the legacy Phase 2 kinds `short_term` / `long_term` are still valid at the service layer so existing rows keep working; the API only creates the four long-term kinds). |
+| Long-term memory | `memories` | `kind` = `note` / `learning` / `preference` / `fact` (the legacy Phase 2 kinds `short_term` / `long_term` are still valid at the service layer so existing rows keep working; the API only creates the four long-term kinds). `content` is stored **AES-256-GCM-encrypted at rest** (audit fix, Defect 1) — the database holds ciphertext only (`mem-v1:<nonce>:<ciphertext+tag>`), the app always sees plaintext. See "Memory encryption at rest" below. |
 | Conversation history | `conversations` + `conversation_messages` | List + full retrieve via the API. |
 | User preferences | `preferences` | Key/value, one row per user+key. `active_persona` lives here too (Phase 4). |
 | Project memory | `memories` with `project_id` | A note linked to a project (`kind="note"`). |
@@ -162,6 +162,28 @@ Import is deterministic and reports per-section counts:
   is preserved across a replace, so a restore never silently switches
   persona. Users, sessions and audit logs are never touched by import.
 
+## Memory encryption at rest (security audit fix, Defect 1)
+
+Long-term memory content is stored **AES-256-GCM-encrypted**
+(`security/memory_encryption.py`, `EncryptedMemoryText` in
+`database/models.py`): the `memories` table holds ciphertext only
+(`mem-v1:<nonce>:<ciphertext+tag>`, fresh random nonce per write);
+the application layer always sees plaintext, so search, recall,
+export and chat work exactly as before. The key comes only from
+`UNIQUE_AI_MEMORY_KEY` in the environment — a missing key fails
+loudly instead of storing plaintext. API secrets stay
+Fernet-encrypted (`security/secrets.py`): Memory = AES-256-GCM,
+API Secrets = Fernet. Conversation messages are OUT of scope and
+stay plaintext. Legacy plaintext rows stay readable until the
+migration encrypts them: run
+`.venv/bin/python scripts/migrate_memory_encryption.py` (backup
+first, idempotent, verifies zero plaintext rows remain; see
+`memory/migration.py` and `documentation/security.md` for the key
+rotation and lost-key recovery procedures). Tests:
+`tests/security/test_memory_encryption.py`,
+`tests/security/test_memory_migration.py`,
+`tests/security/test_memory_integrity.py` (all 15 spec checks).
+
 ## What is NOT migrated from the old app
 
 Nothing. The old app's memory (localStorage encrypted vault in the
@@ -183,5 +205,16 @@ them from the old app first and import the JSON here. The old
 - `tests/test_brain_recall.py` — brain unit test (mock echoes recalled
   memory) + API test (chat recalls a stored memory and reports it;
   turns persist as short-term memory).
+- `tests/security/test_memory_encryption.py` — AES-256-GCM unit tests
+  (ciphertext in DB, exact round-trip, unique nonces, tamper/wrong-key/
+  no-key rejection, version + rotation).
+- `tests/security/test_memory_migration.py` — plaintext migration,
+  idempotency, partial-migration readability, backup + rollback, rekey.
+- `tests/security/test_memory_integrity.py` — search/recall, brain chat
+  over encrypted memory, per-user isolation, no content in logs,
+  backup/restore round-trips.
+- `tests/security/test_api_lock.py` — Master Lock (API Lock): locked
+  mutations → 423, unlock restores, route introspection proving no
+  protected endpoint bypasses the lock.
 
 Run: `.venv/bin/python -m pytest tests/ -q`
