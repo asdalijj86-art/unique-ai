@@ -1432,6 +1432,121 @@
     });
   }
 
+  /* ---------- Phase 5 drawers: Agents + Controller (v3 §4/§5) ---------- */
+  /* MP2 Phase 5: the seven agents (reused Plan 1 roster + workspaces)
+     with owner-only lifecycle control, and the Central Agent
+     Controller (task distribution, progress, handoff trace). Every
+     call below is a versioned /api/v1/* call. */
+  function agentLifecycle(agentName, action, needsConfirm) {
+    if (needsConfirm && !window.confirm("Stop " + agentName + "? It takes no new work until you start it again.")) return;
+    var body = action === "stop" ? { confirm: true } : {};
+    api("/api/v1/agents/" + agentName + "/" + action, { method: "POST", body: body })
+      .then(function () { openAgents(); })
+      .catch(function (err) { alert(action + " failed: " + err.message); });
+  }
+
+  function openAgents() {
+    openDrawer("Agents — seven specialists", function (body) {
+      phase3Note(body, "ORION, NOVA, PIXEL, ATLAS, NEXUS, QUANTUM and CHRONOS — each with its own identity, workspace, history and permissions. A name is a default specialty, not a restriction: every agent can do every kind of work. Paused or stopped agents take no new work; a stopped agent only runs again after you start it.");
+      api("/api/v1/agents").then(function (list) {
+        if (!list) return;
+        list.forEach(function (agent) {
+          var h = document.createElement("h3");
+          h.textContent = agent.name + " — " + agent.specialty + " (" + agent.control_state + ", " + agent.status + ")";
+          body.appendChild(h);
+          kvRow(body, "Workspace", agent.workspace.status + (agent.workspace.current_url ? " — " + agent.workspace.current_url : "") + " (profile: " + agent.workspace.profile_dir + ")");
+          kvRow(body, "Open tasks", String(agent.open_task_count));
+          var revoked = Object.keys(agent.permissions).filter(function (p) { return !agent.permissions[p]; });
+          kvRow(body, "Permissions", revoked.length ? "Revoked: " + revoked.join(", ") : "All six granted");
+          ["start", "pause", "resume", "stop"].forEach(function (action) {
+            var btn = document.createElement("button");
+            btn.className = "btn btn-small";
+            btn.type = "button";
+            btn.textContent = action.charAt(0).toUpperCase() + action.slice(1) + " " + agent.name;
+            btn.disabled = (action === "start" && agent.control_state === "running")
+              || (action === "pause" && agent.control_state !== "running")
+              || (action === "resume" && agent.control_state !== "paused")
+              || (action === "stop" && agent.control_state === "stopped");
+            btn.addEventListener("click", function () { agentLifecycle(agent.name, action, action === "stop"); });
+            body.appendChild(btn);
+          });
+        });
+        phase3Note(body, "Full per-agent browser workspaces arrive in Phase 6 — the profile directory above is the Plan 1 workspace pattern this phase reuses and proves separate. Stopping an agent here is separate from the Master Lock (Security → Emergency Stop), which halts all agents at once.");
+      }).catch(function (err) { drawerError(body, err); });
+    });
+  }
+
+  function openController() {
+    openDrawer("Controller — task distribution", function (body) {
+      phase3Note(body, "The Central Agent Controller understands a request, splits it into steps, picks the right agent per step by workload, retries a failed step once with a different agent, verifies the result and returns one unified answer to UNIQUE/UNICA.");
+      var form = document.createElement("div");
+      var input = document.createElement("input");
+      input.type = "text";
+      input.placeholder = "Ask for multi-step work, e.g. research black holes then remind me tomorrow at 9am";
+      input.style.width = "100%";
+      var submit = document.createElement("button");
+      submit.className = "btn btn-small";
+      submit.type = "button";
+      submit.textContent = "Submit to Controller";
+      submit.addEventListener("click", function () {
+        if (!input.value.trim()) return;
+        api("/api/v1/controller/tasks", { method: "POST", body: { request: input.value.trim() } })
+          .then(function () { openController(); })
+          .catch(function (err) { alert("Submit failed: " + err.message); });
+      });
+      form.appendChild(input);
+      form.appendChild(submit);
+      body.appendChild(form);
+      api("/api/v1/controller/routing").then(function (routing) {
+        if (!routing) return;
+        var h = document.createElement("h3");
+        h.textContent = "Routing — retry limit " + routing.retry_limit + " reassignment (max " + routing.max_attempts_per_subtask + " attempts per step)";
+        body.appendChild(h);
+        var ul = document.createElement("ul");
+        routing.capabilities.forEach(function (cap) {
+          var li = document.createElement("li");
+          li.textContent = cap.label + " → " + cap.agent + " (needs '" + cap.permission + "')";
+          ul.appendChild(li);
+        });
+        body.appendChild(ul);
+      }).catch(function (err) { drawerError(body, err); });
+      api("/api/v1/controller/tasks?limit=10").then(function (tasks) {
+        if (!tasks) return;
+        var h = document.createElement("h3");
+        h.textContent = "Recent tasks";
+        body.appendChild(h);
+        if (!tasks.length) {
+          var none = document.createElement("p");
+          none.textContent = "No controller tasks yet.";
+          body.appendChild(none);
+        }
+        tasks.forEach(function (task) {
+          var line = document.createElement("p");
+          line.textContent = "#" + task.id + " [" + task.status + "] " + task.request
+            + " — " + task.progress.done + "/" + task.progress.total + " steps done (" + task.progress.percent + "%)"
+            + " — verified: " + (task.verification.verified ? "yes" : "no — see the task detail");
+          body.appendChild(line);
+        });
+      }).catch(function (err) { drawerError(body, err); });
+      api("/api/v1/controller/handoffs?limit=10").then(function (handoffs) {
+        if (!handoffs) return;
+        var h = document.createElement("h3");
+        h.textContent = "Handoff trace";
+        body.appendChild(h);
+        if (!handoffs.length) {
+          var none = document.createElement("p");
+          none.textContent = "No handoffs yet — a handoff is recorded whenever a task moves from one agent to another.";
+          body.appendChild(none);
+        }
+        handoffs.forEach(function (entry) {
+          var line = document.createElement("p");
+          line.textContent = "Task " + entry.task_id + ": " + entry.from_agent + " → " + entry.to_agent + " — " + entry.reason;
+          body.appendChild(line);
+        });
+      }).catch(function (err) { drawerError(body, err); });
+    });
+  }
+
   function openSettings() {
     openDrawer("Settings", function (body) {
       api("/api/brain/providers").then(function (providers) {
@@ -2238,6 +2353,8 @@
   });
   $("integrationsBtn").addEventListener("click", openIntegrations);
   $("personasBtn").addEventListener("click", openPersonas);
+  $("agentsBtn").addEventListener("click", openAgents);
+  $("controllerBtn").addEventListener("click", openController);
   $("voiceSettingsBtn").addEventListener("click", openVoiceSettings);
   $("settingsBtn").addEventListener("click", openSettings);
   $("logoutBtn").addEventListener("click", doLogout);
