@@ -964,7 +964,7 @@
             btn.disabled = false;
             if (!r) return;
             result.textContent = r.woke
-              ? "Awake — HTTP " + r.status_code + " in " + (r.elapsed_ms / 1000).toFixed(1) + " s (first response)."
+              ? "Awake — HTTP " + r.status_code + " in " + r.seconds + " s (first response)."
               : "Did not wake within the limit — " + (r.error || "no response") + ". The free server may be asleep or the URL unreachable.";
           }).catch(function (err) {
             btn.disabled = false;
