@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -48,6 +49,16 @@ class Settings:
     gemini_api_key: str = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY", ""))
     gemini_model: str = field(
         default_factory=lambda: os.environ.get("UNIQUE_AI_GEMINI_MODEL", "gemini-2.5-flash")
+    )
+    # --- Browser workspaces (Phase 8, plan §5) ---
+    # Where each agent's persistent browser profile lives. Profiles are
+    # OUTSIDE the repo (never committed) — one directory per agent.
+    # Override with UNIQUE_AI_WORKSPACE_DIR.
+    workspace_dir: str = field(
+        default_factory=lambda: os.environ.get(
+            "UNIQUE_AI_WORKSPACE_DIR",
+            str(Path.home() / ".unique-ai" / "workspaces"),
+        )
     )
 
 

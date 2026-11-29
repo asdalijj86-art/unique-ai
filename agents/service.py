@@ -133,6 +133,7 @@ class AgentService:
         user_id: int,
         brain=None,
         settings=None,
+        workspace_manager=None,
     ) -> None:
         self.db = db
         self.user_id = user_id
@@ -144,6 +145,14 @@ class AgentService:
         # import here would be a cycle).
         self._brain = brain
         self._settings = settings
+        # ``workspace_manager`` is an injected WorkspaceManager (Phase 8,
+        # plan §5). When set, web tasks (``web_search`` / ``research``)
+        # run through the agent's OWN real browser workspace and the
+        # real result titles/URLs land on the task row — see
+        # :meth:`run_web_search` and the augmentation at the end of
+        # :meth:`create_task`. When None (the default), tasks run
+        # through the Core Brain only, exactly as in Phases 6–7.
+        self._workspace_manager = workspace_manager
 
     # -- roster ------------------------------------------------------------
 
@@ -327,6 +336,148 @@ class AgentService:
             detail=f"Task {row.id} created for {agent} (capability={capability}).",
         )
         self._run(row, capability=capability, persona=persona, is_owner=is_owner)
+        # Phase 8 (plan §5): a web task under an agent that owns a real
+        # browser workspace ALSO runs a live search through that
+        # workspace, and the real result titles/URLs are appended to
+        # the row. The brain's answer stays first; a failed live search
+        # is recorded honestly and never fakes the row's ``done`` state
+        # (the brain did answer). Only applies when a workspace manager
+        # was injected — without one, behaviour is exactly Phase 6–7.
+        if (
+            self._workspace_manager is not None
+            and capability in ("web_search", "research")
+            and row.status == "done"
+        ):
+            self._append_live_web_results(row, capability)
+        return row
+
+    def _append_live_web_results(self, row: AgentTask, capability: str) -> None:
+        """Append real workspace search results to a finished web task row."""
+        assert self._workspace_manager is not None
+        detail = self._detail_from_payload(row.payload)
+        query = row.title + (f" {detail}" if detail else "")
+        try:
+            outcome = self._workspace_manager.search(row.agent_name, query)
+        except Exception as exc:  # workspace unavailable — say so, don't fake
+            row.result = (
+                row.result + f"\n\nLive web search unavailable: {exc}"
+            )[:_MAX_RESULT]
+            self.db.commit()
+            return
+        results = outcome.get("results") or []
+        if results:
+            lines = "\n".join(
+                f"{i}. {entry['title']} — {entry['url']}"
+                for i, entry in enumerate(results, start=1)
+            )
+            row.result = (
+                row.result
+                + f"\n\nLive web results (via {row.agent_name} workspace, "
+                + f"engine: {outcome.get('engine', '')}):\n{lines}"
+            )[:_MAX_RESULT]
+        else:
+            row.result = (
+                row.result
+                + "\n\nLive web search: "
+                + f"{outcome.get('status', 'no_results')} — no results "
+                + "returned, none fabricated."
+            )[:_MAX_RESULT]
+        self.db.commit()
+
+    # -- live web tasks (Phase 8, plan §5) --------------------------------
+
+    def run_web_search(
+        self,
+        agent_name: str,
+        query: str,
+        persona: str = "unica",
+        engine: str | None = None,
+    ) -> AgentTask:
+        """Run a web-search task ENTIRELY through the agent's own real
+        browser workspace (NOVA leads web search, ORION leads research —
+        but any agent may run one, equal capabilities, plan §3).
+
+        The task row records the real result titles/URLs as its result
+        and ``done``; a blocked engine (``challenge_detected``) or a
+        workspace failure is a ``failed`` row naming the honest reason —
+        never a fabricated answer. Requires a workspace manager; without
+        one this raises :class:`AgentValidationError` instead of
+        pretending a search happened.
+        """
+        agent = self.get_agent(agent_name).name
+        query = (query or "").strip()
+        if not query:
+            raise AgentValidationError("Search query must not be empty.")
+        if self._workspace_manager is None:
+            raise AgentValidationError(
+                "No browser workspace is configured for live web search."
+            )
+        row = AgentTask(
+            user_id=self.user_id,
+            agent_name=agent,
+            title=f"Web search: {query}",
+            status="pending",
+            payload=f"capability=web_search; detail={query}",
+            result="",
+        )
+        self.db.add(row)
+        self.db.commit()
+        self.db.refresh(row)
+        write_audit_log(
+            self.db,
+            AUDIT_TASK_CREATE,
+            user_id=self.user_id,
+            detail=f"Web-search task {row.id} created for {agent}.",
+        )
+        row.status = "running"
+        self.db.commit()
+        try:
+            outcome = self._workspace_manager.search(agent, query, engine=engine)
+        except Exception as exc:
+            row.result = f"Task failed: {exc}"[:_MAX_RESULT]
+            row.status = "failed"
+            self.db.commit()
+            write_audit_log(
+                self.db,
+                AUDIT_TASK_FAIL,
+                user_id=self.user_id,
+                detail=f"Web-search task {row.id} failed under {agent}: {exc}",
+            )
+            return row
+        results = outcome.get("results") or []
+        if outcome.get("status") == "ready" and results:
+            lines = "\n".join(
+                f"{i}. {entry['title']} — {entry['url']}"
+                for i, entry in enumerate(results, start=1)
+            )
+            row.result = (
+                f"Live web search for {query!r} "
+                f"(engine: {outcome.get('engine', '')}):\n{lines}"
+            )[:_MAX_RESULT]
+            row.status = "done"
+            self.db.commit()
+            write_audit_log(
+                self.db,
+                AUDIT_TASK_COMPLETE,
+                user_id=self.user_id,
+                detail=f"Web-search task {row.id} done by {agent} "
+                f"({len(results)} results, engine={outcome.get('engine', '')}).",
+            )
+        else:
+            row.result = (
+                f"Live web search for {query!r} returned no results: "
+                f"{outcome.get('status', 'no_results')} "
+                f"({outcome.get('current_url', '')}). No results fabricated."
+            )[:_MAX_RESULT]
+            row.status = "failed"
+            self.db.commit()
+            write_audit_log(
+                self.db,
+                AUDIT_TASK_FAIL,
+                user_id=self.user_id,
+                detail=f"Web-search task {row.id} under {agent}: "
+                f"{outcome.get('status', 'no_results')}.",
+            )
         return row
 
     def _run(

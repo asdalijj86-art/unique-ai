@@ -45,6 +45,20 @@ Phase 7 (task distribution engine, plan §4) adds:
 Unknown distributed task → 404; bad input → 400. Distribution is
 owner-only; reads need any authenticated user (scoped to their own
 tasks).
+
+Phase 8 (seven live browser workspaces, plan §5) adds:
+- GET  /api/workspaces — all seven workspaces with live status
+- GET  /api/workspaces/{agent} — one agent's workspace status
+- POST /api/workspaces/{agent}/navigate {url} — real page load
+- POST /api/workspaces/{agent}/search {query, engine?} — real search
+  through the agent's own workspace; real result titles/URLs are
+  stored on a new agent task row (NOVA/ORION web tasks run here)
+- GET  /api/workspaces/{agent}/screenshot — real PNG of the page
+- POST /api/workspaces/{agent}/close — close the agent's context
+All workspace endpoints are owner-only. Unknown agent → 404, bad
+input → 400, no token → 401, non-owner → 403, browser failure → 502.
+A login/CAPTCHA page is reported as login_required /
+challenge_detected — never bypassed.
 """
 
 from __future__ import annotations
@@ -55,6 +69,7 @@ import sys
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session as SASession
 
@@ -101,6 +116,11 @@ from personalities import get_persona, is_valid_persona, list_personas
 from personalities.service import get_active_persona, set_active_persona
 from security.audit import write_audit_log
 from security.auth import AuthError, get_user_from_token, login, logout, register_user
+from browser.manager import (
+    WorkspaceError,
+    WorkspaceManager,
+    WorkspaceValidationError,
+)
 
 
 class RegisterRequest(BaseModel):
@@ -372,6 +392,69 @@ class SubtaskResponse(BaseModel):
     updated_at: str | None = None
 
 
+class WorkspaceNavigateRequest(BaseModel):
+    # Validated manually (not with min_length) so bad input is a 400,
+    # not a 422 — the workspaces API promises 400 for bad input.
+    url: str = Field(default="")
+
+
+class WorkspaceSearchRequest(BaseModel):
+    # Validated manually (not with min_length) so bad input is a 400,
+    # not a 422. ``engine`` is optional: duckduckgo / bing / wikipedia;
+    # when omitted the chain duckduckgo → bing → wikipedia is tried.
+    query: str = Field(default="")
+    engine: str | None = Field(default=None, max_length=16)
+
+
+class WorkspaceSearchResult(BaseModel):
+    title: str
+    url: str
+
+
+class WorkspaceTabResponse(BaseModel):
+    url: str
+    title: str
+
+
+class WorkspaceSearchRecord(BaseModel):
+    query: str
+    engine: str
+    status: str
+    result_count: int
+    at: str | None = None
+
+
+class WorkspaceResponse(BaseModel):
+    agent: str
+    status: str
+    current_url: str
+    current_title: str
+    current_task: str
+    tabs: list[WorkspaceTabResponse]
+    searches: list[WorkspaceSearchRecord]
+    results: list[WorkspaceSearchResult]
+    results_engine: str
+    result_count: int
+    logs: list[str]
+    last_error: str
+    recovery_status: str
+    screenshot_count: int
+    profile_dir: str
+
+
+class WorkspaceSearchResponse(BaseModel):
+    agent: str
+    query: str
+    engine: str
+    status: str
+    task_status: str
+    task_id: int | None = None
+    results: list[WorkspaceSearchResult]
+    result_count: int
+    current_url: str
+    current_title: str
+
+
 class TaskProgressResponse(BaseModel):
     total: int
     done: int
@@ -459,8 +542,15 @@ def _agent_task_response(row: AgentTask) -> AgentTaskResponse:
     )
 
 
-def _agents_service(user: User, db: SASession, settings: Settings) -> AgentService:
-    return AgentService(db, user.id, settings=settings)
+def _agents_service(
+    user: User,
+    db: SASession,
+    settings: Settings,
+    workspace_manager: WorkspaceManager | None = None,
+) -> AgentService:
+    return AgentService(
+        db, user.id, settings=settings, workspace_manager=workspace_manager
+    )
 
 
 def _agent_or_404(name: str):
@@ -489,17 +579,26 @@ def _memory_error_to_http(exc: Exception) -> HTTPException:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
+    # Phase 8 (plan §5): one workspace manager per app instance. It
+    # starts no browser until first use (lazy), and its profiles live
+    # under settings.workspace_dir — outside the repo, never committed.
+    workspace_manager = WorkspaceManager(base_dir=settings.workspace_dir)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         init_db(settings)
-        yield
+        try:
+            yield
+        finally:
+            workspace_manager.shutdown()
 
     app = FastAPI(
         title="UNIQUE AI",
         description="UNIQUE AI backend — Master Plan 1",
-        version="0.6.0",
+        version="0.7.0",
         lifespan=lifespan,
     )
+    app.state.workspace_manager = workspace_manager
 
     @app.get("/health")
     def health(db: SASession = Depends(get_db)):
@@ -1028,6 +1127,132 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
             ) from exc
         return _distributed_task_response(engine, row)
+
+    # --- Live browser workspaces (Phase 8, plan §5) ----------------------
+    # All workspace endpoints are owner-only. A workspace reports what
+    # its real browser actually shows: a login page is login_required,
+    # a CAPTCHA/bot-check page is challenge_detected — never bypassed,
+    # never faked.
+
+    def _workspace_response(state: dict) -> WorkspaceResponse:
+        return WorkspaceResponse(**state)
+
+    def _workspace_error_to_http(exc: Exception) -> HTTPException:
+        if isinstance(exc, WorkspaceValidationError):
+            return HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            )
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+        )
+
+    @app.get("/api/workspaces", response_model=list[WorkspaceResponse])
+    def list_workspaces_route(user: User = Depends(_current_owner)):
+        return [
+            _workspace_response(state)
+            for state in workspace_manager.list_workspaces()
+        ]
+
+    @app.get("/api/workspaces/{agent}", response_model=WorkspaceResponse)
+    def get_workspace_route(
+        agent: str,
+        user: User = Depends(_current_owner),
+    ):
+        _agent_or_404(agent)
+        return _workspace_response(workspace_manager.status(agent))
+
+    @app.post("/api/workspaces/{agent}/navigate", response_model=WorkspaceResponse)
+    def navigate_workspace_route(
+        agent: str,
+        req: WorkspaceNavigateRequest,
+        user: User = Depends(_current_owner),
+    ):
+        _agent_or_404(agent)
+        try:
+            state = workspace_manager.navigate(agent, req.url)
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        return _workspace_response(state)
+
+    @app.post("/api/workspaces/{agent}/search", response_model=WorkspaceSearchResponse)
+    def search_workspace_route(
+        agent: str,
+        req: WorkspaceSearchRequest,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(agent)
+        if req.engine is not None and req.engine.strip().lower() not in (
+            "duckduckgo",
+            "bing",
+            "wikipedia",
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="engine must be 'duckduckgo', 'bing' or 'wikipedia'.",
+            )
+        # NOVA (web search) / ORION (research) web tasks execute through
+        # the agent's OWN real workspace; the real result titles/URLs
+        # are stored on the agent task row (see
+        # AgentService.run_web_search). One search only: the requested
+        # engine, or the default chain when none was asked for.
+        service = _agents_service(
+            user, db, settings, workspace_manager=workspace_manager
+        )
+        try:
+            row = service.run_web_search(
+                agent,
+                req.query,
+                persona="unica",
+                engine=(
+                    req.engine.strip().lower() if req.engine else None
+                ),
+            )
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        except AgentValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        state = workspace_manager.status(agent)
+        return WorkspaceSearchResponse(
+            agent=agent.upper(),
+            query=req.query.strip(),
+            engine=state["results_engine"],
+            status=state["status"],
+            task_status=row.status,
+            task_id=row.id,
+            results=[
+                WorkspaceSearchResult(**entry) for entry in state["results"]
+            ],
+            result_count=state["result_count"],
+            current_url=state["current_url"],
+            current_title=state["current_title"],
+        )
+
+    @app.get("/api/workspaces/{agent}/screenshot")
+    def screenshot_workspace_route(
+        agent: str,
+        user: User = Depends(_current_owner),
+    ):
+        _agent_or_404(agent)
+        try:
+            png = workspace_manager.screenshot(agent)
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        return Response(content=png, media_type="image/png")
+
+    @app.post("/api/workspaces/{agent}/close", response_model=WorkspaceResponse)
+    def close_workspace_route(
+        agent: str,
+        user: User = Depends(_current_owner),
+    ):
+        _agent_or_404(agent)
+        try:
+            state = workspace_manager.close(agent)
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        return _workspace_response(state)
 
     # --- Core Brain (Phase 3, plan §8) -----------------------------------
 

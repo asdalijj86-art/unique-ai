@@ -9,3 +9,9 @@ cryptography==44.0.0
 python-dotenv==1.0.1
 httpx==0.28.1
 pytest==8.3.4
+# Phase 8 (plan §5): real headless Chromium workspaces via Playwright.
+# Chromium itself is downloaded separately:
+#   .venv/bin/python -m playwright install chromium
+# (In this VM the stock downloader fails — see documentation/workspaces.md
+# for the manual download + extract that was used instead.)
+playwright==1.49.1
