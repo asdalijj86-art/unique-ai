@@ -229,6 +229,16 @@ class TaskEngine:
             ]
             if permitted:
                 candidates = permitted
+        # Phase 5 (v3 §5, supplement §4): a paused or stopped agent
+        # never gets a step — the Controller's load balancing only
+        # spreads work over agents that are actually running. When
+        # db/user_id are not given (direct unit use of _pick_agent)
+        # there is no stored state to consult, so nothing is filtered.
+        if db is not None and user_id is not None:
+            from agents.control import runnable_agents
+
+            runnable = set(runnable_agents(db, user_id))
+            candidates = [n for n in candidates if n in runnable]
         if not candidates:
             raise TaskEngineError("No agent is available to run this subtask.")
         return min(

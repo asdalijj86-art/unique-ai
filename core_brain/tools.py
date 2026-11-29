@@ -12,6 +12,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from core_brain.code_exec import run_python_code
+from core_brain.documents import read_document
+
 # JSON-ish type names accepted in a tool's argument schema.
 _ARG_TYPES: dict[str, type | tuple[type, ...]] = {
     "str": str,
@@ -110,3 +113,29 @@ class ToolRegistry:
             }
             for tool in (self._tools[name] for name in self.list_tools())
         ]
+
+
+def default_tools(documents_base_dir: str | None = None) -> ToolRegistry:
+    """The shared tool registry the Core Brain uses (Master Plan 1,
+    Phase 3) — the SAME implementations, built by one factory so the
+    brain and the permission-checked registry (``agents.tool_registry``)
+    can never drift apart. There is exactly one tool list.
+
+    - ``read_document`` — read a plain-text / Markdown document.
+    - ``run_code`` — run owner-authorized Python code.
+    """
+    registry = ToolRegistry()
+    base_dir = documents_base_dir or "."
+    registry.register_function(
+        "read_document",
+        "Read a plain-text (.txt) or Markdown (.md) document under the allowed directory.",
+        {"path": "str"},
+        lambda path: read_document(path, base_dir),
+    )
+    registry.register_function(
+        "run_code",
+        "Run owner-authorized Python code (python3 -c only, timeout, no shell). Owner only.",
+        {"code": "str"},
+        lambda code: run_python_code(code).stdout,
+    )
+    return registry

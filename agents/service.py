@@ -62,6 +62,7 @@ from agents.roster import (
     normalize_agent_name,
     normalize_capability,
 )
+from agents.control import AgentNotRunnable, require_agent_runnable
 from database.models import AgentTask
 from memory.service import MemoryService
 from security.audit import write_audit_log
@@ -111,13 +112,18 @@ class AgentLocked(AgentError):
 
 def _check_agent_allowed(db: SASession, user_id: int, agent_name: str, capability: str) -> None:
     """Phase 13 enforcement, shared by create_task / run_web_search:
-    the Master Lock refuses everything, and a revoked permission
-    refuses the task (403 + audit). Raises AgentLocked /
-    AgentPermissionDenied."""
+    the Master Lock refuses everything, a paused/stopped agent refuses
+    new work (Phase 5 lifecycle control — 409 at the API layer), and a
+    revoked permission refuses the task (403 + audit). Raises
+    AgentLocked / AgentNotRunnable / AgentPermissionDenied."""
     try:
         require_unlocked(db, user_id)
     except AppLockedError as exc:
         raise AgentLocked(str(exc)) from exc
+    # Phase 5 (v3 §5, supplement §4): a paused or stopped agent takes
+    # no new work — checked before the permission, because the agent
+    # is halted outright, not merely unpermitted for this capability.
+    require_agent_runnable(db, user_id, agent_name)
     permission = permission_for_capability(capability)
     if not has_permission(db, user_id, agent_name, permission):
         deny_audit(db, user_id, agent_name, permission, f"task (capability={capability})")

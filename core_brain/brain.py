@@ -27,8 +27,8 @@ from dataclasses import dataclass, field
 
 from config.settings import Settings, get_settings
 from core_brain import intent as intent_module
-from core_brain.code_exec import CodeExecError, run_python_code
-from core_brain.documents import DocumentError, read_document
+from core_brain.code_exec import CodeExecError
+from core_brain.documents import DocumentError
 from core_brain.planning import Plan, PlanStep, plan_for
 from core_brain.providers import provider_chain
 from core_brain.providers.base import BaseProvider, ChatMessage, ProviderError
@@ -80,21 +80,12 @@ class CoreBrain:
         self.tools = tools or self._default_tools()
 
     def _default_tools(self) -> ToolRegistry:
-        registry = ToolRegistry()
-        base_dir = self.documents_base_dir or "."
-        registry.register_function(
-            "read_document",
-            "Read a plain-text (.txt) or Markdown (.md) document under the allowed directory.",
-            {"path": "str"},
-            lambda path: read_document(path, base_dir),
-        )
-        registry.register_function(
-            "run_code",
-            "Run owner-authorized Python code (python3 -c only, timeout, no shell). Owner only.",
-            {"code": "str"},
-            lambda code: run_python_code(code).stdout,
-        )
-        return registry
+        # One factory for the shared tool list (see tools.default_tools):
+        # the brain and the permission-checked registry use the same
+        # implementations, never two lists.
+        from core_brain.tools import default_tools
+
+        return default_tools(self.documents_base_dir)
 
     @property
     def primary_provider(self) -> BaseProvider:
