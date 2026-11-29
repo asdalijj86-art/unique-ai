@@ -14,7 +14,7 @@
  */
 
 const LIVE_URL = 'https://unique-ai-n4p3.onrender.com/';
-const LOCAL_URL = 'http://localhost:5000/';
+const LOCAL_URL = 'http://localhost:8000/';
 
 async function getAppUrl() {
   try {
@@ -27,7 +27,7 @@ async function getAppUrl() {
 }
 
 async function findAppTab() {
-  const tabs = await chrome.tabs.query({ url: ['http://localhost:5000/*', 'https://unique-ai-n4p3.onrender.com/*'] });
+  const tabs = await chrome.tabs.query({ url: ['http://localhost:8000/*', 'https://unique-ai-n4p3.onrender.com/*'] });
   return tabs[0] || null;
 }
 

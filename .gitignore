@@ -1,12 +1,9 @@
 node_modules/
-server/dist/
 .DS_Store
-# Secrets — never commit. Server accounts, sessions, the master secret
-# for per-user key encryption, and the security log live here.
+# Secrets — never commit. The owner secret key lives in `.env` only.
 .env
 .env.*
 !.env.example
-server/data/
 
 # Master Plan 1 — Python backend (Phase 2)
 .venv/
@@ -17,3 +14,12 @@ __pycache__/
 *.db
 *.sqlite3
 database/*.db
+
+# Electron packaging (Phase 14) — built artifacts, never committed.
+# The source (main.js, preload.js, package.json) is tracked; the
+# packaged app is rebuilt with `npm run pack` / `npm run dist` in
+# deployment/electron/ (see documentation/installation.md).
+deployment/electron/dist/
+deployment/electron/*.AppImage
+deployment/electron/*.dmg
+deployment/electron/*.exe

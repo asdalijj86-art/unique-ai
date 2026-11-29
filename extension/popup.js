@@ -3,7 +3,7 @@
  * app URL the extension uses (live site or the laptop's localhost).
  */
 const LIVE = 'https://unique-ai-n4p3.onrender.com/';
-const LOCAL = 'http://localhost:5000/';
+const LOCAL = 'http://localhost:8000/';
 
 const liveBtn = document.getElementById('live');
 const localBtn = document.getElementById('local');
@@ -26,7 +26,7 @@ localBtn.addEventListener('click', async () => {
 document.getElementById('open').addEventListener('click', async () => {
   const stored = await chrome.storage.sync.get(['uniqueAiUrl']);
   const url = stored.uniqueAiUrl === 'local' ? LOCAL : LIVE;
-  const tabs = await chrome.tabs.query({ url: ['http://localhost:5000/*', 'https://unique-ai-n4p3.onrender.com/*'] });
+  const tabs = await chrome.tabs.query({ url: ['http://localhost:8000/*', 'https://unique-ai-n4p3.onrender.com/*'] });
   if (tabs[0]) {
     await chrome.tabs.update(tabs[0].id, { active: true });
     await chrome.windows.update(tabs[0].windowId, { focused: true });

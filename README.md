@@ -14,7 +14,7 @@ Names are specialties, not restrictions: every agent can do every task.
 
 ```
 UNIQUE-AI/
-├── frontend/        # Desktop dashboard (Phase 9: React + TypeScript, Electron)
+├── frontend/        # Desktop dashboard (Phase 9: plain HTML/CSS/JS, no build step — Electron wraps the same files in Phase 14)
 ├── backend/         # Python + FastAPI backend (this phase)
 │   ├── main.py          # app factory, /health, /api/auth/*
 │   └── requirements.txt # pinned dependencies
@@ -37,22 +37,22 @@ UNIQUE-AI/
 └── .env.example
 ```
 
-## Status — Phases 2–5 complete
+## Status — all 14 phases complete
 
 - [x] Phase 1 — Inspect + feasibility report (see `files/master-plan-1-feasibility-report.md`)
 - [x] **Phase 2 — Project structure, SQLite database, owner authentication**
 - [x] **Phase 3 — UNIQUE CORE BRAIN + AI provider interface** (see `documentation/core-brain.md`)
 - [x] **Phase 4 — UNIQUE + UNICA personalities** (see `documentation/personas.md`)
 - [x] Phase 5 — Shared memory (see `documentation/memory.md`)
-- [ ] Phase 6 — Seven agents
-- [ ] Phase 7 — Task distribution engine
-- [ ] Phase 8 — Seven live browser workspaces
-- [ ] Phase 9 — Desktop dashboard + avatars
+- [x] Phase 6 — Seven agents (see `documentation/agents.md`)
+- [x] Phase 7 — Task distribution engine (see `documentation/task-engine.md`)
+- [x] Phase 8 — Seven live browser workspaces (see `documentation/workspaces.md`)
+- [x] Phase 9 — Desktop dashboard + avatars (see `documentation/dashboard.md`)
 - [x] Phase 10 — Interactive world map (MapLibre) (see `documentation/map.md`)
 - [x] Phase 11 — Voice system (see `documentation/voice.md`)
 - [x] Phase 12 — Integrations (see `documentation/integrations.md`)
 - [x] Phase 13 — Security, emergency stop, logs, backups (see `documentation/security.md`)
-- [ ] Phase 14 — Automated tests, bug fixes, installation
+- [x] Phase 14 — Automated tests, bug fixes, installation (see `documentation/installation.md`, `documentation/configuration.md`, `documentation/backup-recovery.md`)
 
 ## Phase 2 — what was built
 
@@ -185,6 +185,51 @@ UNIQUE-AI/
 - **Tests**: 29 new security tests; behaviour verification
   `scripts/verify_security.py` 51/51.
 
+## Phase 14 — what was built
+
+- **Full user-journey test** (`tests/test_phase14_journey.py`):
+  register → chat → memory → voice settings → persona switch →
+  agent task → distributed task → workspaces → map files →
+  integration draft (nothing sent) → full backup → delete →
+  restore → Master Lock → unlock → chat works again, plus the audit
+  trail. And a regression test that the old Node app stays gone.
+- **Final verification** (`scripts/verify_final.py`): live server on
+  a throwaway DB + headless-Chromium dashboard render, one headline
+  behaviour per phase — **55/55 checks, run twice** (screenshots
+  `/tmp/phase14-verify/dashboard-map.png` + `dashboard-locked.png`).
+  Three of its checks caught real script bugs during the run (wrong
+  response-field names); the product was correct each time.
+- **Electron desktop app** (`deployment/electron/`): real main
+  process that starts the FastAPI backend + opens the dashboard in
+  an app window; packaged with electron-builder
+  (`dist/linux-unpacked/`, 277 MB) and proven to launch under Xvfb
+  (backend up, `/health` ok, window loaded the dashboard). The
+  packaged app does not bundle Python — it finds the checkout venv.
+  A `start-desktop.sh` fallback (backend + Chrome `--app` window)
+  ships for machines where Electron cannot run.
+- **Laptop fit check** (honest): the full install is ~2.3 GB and
+  does **not** fit in the 838 MB free on his 10 GB Chromebook
+  container without freeing space first. New escape hatch:
+  `UNIQUE_AI_CHROMIUM_EXECUTABLE` lets workspaces share the system
+  Chrome instead of Playwright's 858 MB Chromium. See
+  `documentation/installation.md` §10.
+- **Cleanup:** the old Node backend (`server/`, 25 tracked files +
+  86 MB `node_modules` + 14 MB `dist`), the 25 old `.mjs` test
+  scripts, `security-selftest.mjs` and the root `package.json` were
+  removed — nothing in the new code imported them. The old
+  server's user-data snapshot was preserved at
+  `~/workspace/unique-ai-old-server-data/`; its code survives on
+  branch `stonic-feel-phase1` and in the untouched safety backup.
+  The Chrome extension was kept (it makes no API calls) with its
+  local URL moved from `:5000` to `:8000`.
+- **Docs:** `documentation/installation.md` (rewritten, proven by a
+  clean-checkout install test), `documentation/configuration.md`
+  (every env var), `documentation/backup-recovery.md` (new),
+  `documentation/README.md` (index). The root README phase
+  checklist now reflects the true final state (Phases 6–9 were
+  unchecked — fixed).
+- **Tests**: 3 new tests; full suite **332 passed**.
+
 ## Quick start (development)
 
 See `documentation/installation.md` and `documentation/configuration.md`.
@@ -201,15 +246,17 @@ python3 -m venv .venv
 
 ## Notes
 
-- **Old app removal (in progress):** the previous web app is removed
-  phase by phase as each replacement is built and verified (see
-  `files/master-plan-1-change-report.md` §5). Phase 9 deleted the old
-  React front (`client/`, including the silhouette face) and replaced it
-  with the new dashboard in `frontend/`; the old Node server (`server/`)
-  remains until Phase 14's cleanup. The old app stays safe on branch
-  `stonic-feel-phase1` and in git history. The old README's API notes
-  (`/api/openai/chat`, `/api/openai/speech`, `/api/healthz`) describe
-  that old Node server, not the new Python backend.
+- **Old app removal (complete in Phase 14):** the previous web app
+  is removed phase by phase as each replacement was built and
+  verified (see `files/master-plan-1-change-report.md` §5). Phase 9
+  deleted the old React front (`client/`, including the silhouette
+  face) and replaced it with the new dashboard in `frontend/`; Phase
+  14 deleted the old Node server (`server/`), the old `.mjs` test
+  scripts, `security-selftest.mjs` and the root `package.json`. The
+  old app stays safe on branch `stonic-feel-phase1`, in git history,
+  and in the untouched safety backups. The old README's API notes
+  (`/api/openai/chat`, `/api/openai/speech`, `/api/healthz`)
+  described that old Node server, not the new Python backend.
 - **Branch:** work happens on branch `master-plan-1` only. `main` and
   `stonic-feel-phase1` are never touched; nothing is pushed without the
   user's say-so.

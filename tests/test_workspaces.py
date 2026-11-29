@@ -43,6 +43,25 @@ def manager(tmp_path):
     instance.shutdown()
 
 
+def test_chromium_executable_override_from_env(monkeypatch, tmp_path):
+    """Phase 14 (laptop fit): UNIQUE_AI_CHROMIUM_EXECUTABLE lets the
+    owner run workspaces in the system Chromium instead of Playwright's
+    bundled one (~858 MB saved). Constructor-only check — no browser
+    is launched here. Unset means Playwright's Chromium, as before."""
+    monkeypatch.setenv("UNIQUE_AI_CHROMIUM_EXECUTABLE", "/usr/bin/google-chrome")
+    manager = WorkspaceManager(base_dir=str(tmp_path / "workspaces"))
+    try:
+        assert manager._chromium_executable == "/usr/bin/google-chrome"
+    finally:
+        manager.shutdown()
+    monkeypatch.delenv("UNIQUE_AI_CHROMIUM_EXECUTABLE", raising=False)
+    manager2 = WorkspaceManager(base_dir=str(tmp_path / "workspaces2"))
+    try:
+        assert manager2._chromium_executable is None
+    finally:
+        manager2.shutdown()
+
+
 def _make_user(db_session, username="owner"):
     user = User(username=username, password_hash="x", is_owner=True)
     db_session.add(user)

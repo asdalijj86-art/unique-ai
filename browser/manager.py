@@ -174,6 +174,18 @@ def _decode_duckduckgo_url(href: str) -> str:
     return href
 
 
+def _default_chromium_executable() -> str | None:
+    """Optional system Chromium for workspaces (Phase 14, laptop fit).
+
+    When ``UNIQUE_AI_CHROMIUM_EXECUTABLE`` names a Chromium/Chrome
+    binary, workspaces run in it instead of Playwright's bundled
+    Chromium — saving ~858 MB on a tight disk (his Chromebook Linux
+    container). Unset (default) keeps Playwright's own Chromium.
+    """
+    override = os.environ.get("UNIQUE_AI_CHROMIUM_EXECUTABLE", "").strip()
+    return override or None
+
+
 class WorkspaceManager:
     """Owns the seven per-agent browser workspaces."""
 
@@ -184,12 +196,20 @@ class WorkspaceManager:
         navigation_timeout_ms: int = 30000,
         search_goto_timeout_ms: int = 25000,
         search_wait_ms: int = 10000,
+        chromium_executable: str | Path | None = None,
     ) -> None:
         self.base_dir = Path(base_dir) if base_dir is not None else _default_base_dir()
         self._headless = headless
         self._navigation_timeout_ms = navigation_timeout_ms
         self._search_goto_timeout_ms = search_goto_timeout_ms
         self._search_wait_ms = search_wait_ms
+        # Phase 14: share the system Chromium when the owner asks for
+        # it (env UNIQUE_AI_CHROMIUM_EXECUTABLE). None = Playwright's
+        # bundled Chromium, exactly as before.
+        if chromium_executable is not None:
+            self._chromium_executable = str(chromium_executable)
+        else:
+            self._chromium_executable = _default_chromium_executable()
 
         # Per-agent state (plain data, lock-guarded; see module docstring).
         self._state_lock = threading.Lock()
@@ -408,7 +428,7 @@ class WorkspaceManager:
             # up a stray proxy from the environment.
             args.append("--no-proxy-server")
         try:
-            context = self._playwright.chromium.launch_persistent_context(
+            launch_kwargs: dict = dict(
                 user_data_dir=str(profile_dir),
                 headless=self._headless,
                 args=args,
@@ -416,6 +436,11 @@ class WorkspaceManager:
                 ignore_https_errors=self._ignore_https_errors,
                 viewport={"width": 1280, "height": 720},
             )
+            if self._chromium_executable:
+                # Phase 14: run workspaces in the owner's own Chromium
+                # instead of Playwright's bundled one (saves ~858 MB).
+                launch_kwargs["executable_path"] = self._chromium_executable
+            context = self._playwright.chromium.launch_persistent_context(**launch_kwargs)
         except Exception as exc:
             raise WorkspaceError(
                 f"Could not open {agent}'s browser workspace: {exc}"

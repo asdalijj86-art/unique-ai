@@ -11,7 +11,16 @@ The find-a-way route for the two things a plain web page cannot do:
    the in-app floating character is used instead.)
 
 Plus `Ctrl+Shift+Y` opens the app, and the popup picks live site vs
-laptop (`localhost:5000`).
+laptop (`localhost:8000`).
+
+> **Phase 14 note (2026-11-29):** the "local" button now points at the
+> new Python backend's default port (`:8000`, see
+> `documentation/installation.md`). The "live" button still opens the
+> old Render web app (`unique-ai-n4p3.onrender.com`) — that site runs
+> the pre-Master-Plan-1 app, not this desktop build. The extension
+> itself makes no API calls: it only opens/finds the app tab and
+> injects the floating dot, so it works with the new dashboard
+> unchanged.
 
 ## Install (Chrome / Edge / Brave — unpacked, 1 minute)
 
