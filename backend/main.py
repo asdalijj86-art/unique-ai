@@ -111,6 +111,32 @@ sensitive action writes an audit row. An agent context (requests
 carrying an ``X-Agent-Name`` header) can never touch any
 ``/api/security/*`` endpoint — agents must never change their own
 permissions or disable the owner's security controls.
+
+Master Plan 2 v3, Phase 2 (cloud base — reordered, user decision 8)
+adds the versioned server surface under ``/api/v1/...``:
+- GET  /api/v1/status — API version, app version, database backend
+  (SQLite local / PostgreSQL cloud), schema version, cloud-provider
+  statuses, Master Lock state. The versioned boundary for the new
+  client–server split (v3 §1/§9): the server owns AI orchestration,
+  agents, accounts, shared memory, DB, sync, background tasks,
+  scheduling, API integrations and security; the client keeps UI,
+  personalities, agent selection, voice controls, local settings,
+  offline cache, local tasks, notifications and PWA. NO secret keys
+  ever live in the client.
+- GET  /api/v1/cloud/status — the free-infrastructure position
+  (Cloudflare Pages/Workers, Neon Free Postgres, R2, Gemini
+  Flash-Lite, GitHub, UptimeRobot): each ``configured`` or
+  ``needs-credentials``; free servers sleep, NO true 24/7 on free.
+- GET  /api/v1/cloud/wake?url=… — measure one wake (T-25).
+- GET/POST /api/v1/sync/* — change history, push, conflict
+  resolution, restore a superseded version, offline queue (T-24/T-27).
+- GET/DELETE /api/v1/sessions + /api/v1/devices — per-device sessions
+  (list, revoke one session, revoke one device) (T-2).
+- POST /api/v1/account/delete/request|confirm|cancel + GET status —
+  two-step account deletion: re-authentication + explicit final
+  approval (v3 §23, T-23). Backend only; the UI comes in Phase 3.
+All existing ``/api/...`` routes keep working unchanged — the v1
+surface is additive, never a breaking rename.
 """
 
 from __future__ import annotations
@@ -214,6 +240,30 @@ from browser.manager import (
     WorkspaceManager,
     WorkspaceValidationError,
 )
+from cloud.providers import free_tier_summary, provider_statuses
+from cloud.wake import describe_sleep_behaviour, measure_wake
+from database.migrations import SCHEMA_VERSION, get_schema_version
+from database.providers import describe_database
+from database.sync import (
+    SyncConflict,
+    SyncError,
+    change_to_dict,
+    drain_queue,
+    enqueue_offline,
+    list_history,
+    push_change,
+    queue_to_dict,
+    resolve_conflict,
+    restore_version,
+)
+from security.account_deletion import (
+    AccountDeletionError,
+    cancel_deletion,
+    confirm_deletion,
+    deletion_status,
+    request_deletion,
+)
+from security.devices import list_devices, list_sessions, revoke_device, revoke_session
 from voice.errors import TTSError, VoiceProviderUnavailable
 from voice.service import VoiceService
 from integrations.base import (
@@ -238,6 +288,10 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=64)
     password: str = Field(..., min_length=1)
+    # Phase 2 (cloud base): tag the session with its device so the
+    # owner can list/revoke per device. Identifiers, not secrets.
+    device_id: str | None = Field(default=None, max_length=128)
+    device_name: str | None = Field(default=None, max_length=128)
 
 
 class UserResponse(BaseModel):
@@ -696,6 +750,43 @@ class BiometricAuthenticateCompleteRequest(BaseModel):
     assertion: dict = Field(default_factory=dict)
 
 
+# --- Master Plan 2 v3, Phase 2 (cloud base): /api/v1/* ----------------
+# Versioned server surface for the client–server split. All new
+# server capabilities live here; the unversioned /api/... routes
+# above keep working unchanged.
+
+
+class ApiV1StatusResponse(BaseModel):
+    api_version: str
+    app_version: str
+    database: dict
+    schema_version: int
+    cloud: dict
+    locked: bool
+
+
+class SyncPushRequest(BaseModel):
+    entity_type: str = Field(default="", max_length=64)
+    entity_id: str = Field(default="", max_length=128)
+    operation: str = Field(default="update", max_length=16)
+    payload: dict = Field(default_factory=dict)
+    origin_device_id: str | None = Field(default=None, max_length=128)
+
+
+class SyncConflictResolveRequest(BaseModel):
+    resolution: str = Field(default="", max_length=16)
+
+
+class AccountDeleteRequestBody(BaseModel):
+    password: str = Field(default="", max_length=512)
+    reason: str = Field(default="", max_length=1000)
+
+
+class AccountDeleteConfirmBody(BaseModel):
+    password: str = Field(default="", max_length=512)
+    confirm: bool = False
+
+
 # Phase 9 (plan §6): process start time for the dashboard's uptime readout.
 _PROCESS_STARTED_AT = time.time()
 
@@ -1140,8 +1231,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="UNIQUE AI",
-        description="UNIQUE AI backend — Master Plan 1",
-        version="0.8.0",
+        description="UNIQUE AI backend — Master Plan 2 Phase 2 (cloud base)",
+        version="0.9.0",
         lifespan=lifespan,
     )
     app.state.workspace_manager = workspace_manager
@@ -1214,6 +1305,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 settings=settings,
                 ip_address=_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
+                device_id=req.device_id,
+                device_name=req.device_name,
             )
         except AuthError as exc:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
@@ -1234,6 +1327,277 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/auth/me", response_model=UserResponse)
     def me(user: User = Depends(_current_user)):
         return user
+
+    # --- Master Plan 2 v3, Phase 2 (cloud base): /api/v1/* ----------
+    # The versioned server boundary. Server owns orchestration,
+    # agents, accounts, shared memory, DB, sync, tasks, scheduling,
+    # integrations and security; the client (Phase 3 web app/PWA)
+    # keeps UI, personalities, agent selection, voice controls, local
+    # settings, offline cache, local tasks and notifications. NO
+    # secret key ever lives in the client — the client holds only its
+    # own session token, and every v1 mutation below is owner-only.
+
+    @app.get("/api/v1/status", response_model=ApiV1StatusResponse)
+    def api_v1_status(
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        return ApiV1StatusResponse(
+            api_version="1",
+            app_version="0.9.0",
+            database=describe_database(settings),
+            schema_version=get_schema_version(db.get_bind()),
+            cloud=free_tier_summary(settings),
+            locked=is_locked(db, user.id),
+        )
+
+    @app.get("/api/v1/cloud/status")
+    def api_v1_cloud_status(user: User = Depends(_current_user)):
+        # Free-only, honest: each provider configured or
+        # needs-credentials; no true 24/7 on the free tier.
+        return free_tier_summary(settings)
+
+    @app.get("/api/v1/cloud/wake")
+    def api_v1_cloud_wake(
+        url: str,
+        user: User = Depends(_current_owner),
+    ):
+        # T-25: measure one wake of a free server. Owner-only; the URL
+        # must be http(s), the wait is capped at the 120 s threshold,
+        # and the call is a read-only GET that changes nothing.
+        if not url.lower().startswith(("http://", "https://")):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="url must start with http:// or https://.",
+            )
+        result = measure_wake(url)
+        result["sleep_behaviour"] = describe_sleep_behaviour()
+        return result
+
+    # --- Sync (T-24/T-27) -------------------------------------------
+    # Agent contexts are refused: sync is account-level state, and a
+    # sync push must never let an agent overwrite the owner's data.
+
+    @app.get("/api/v1/sync/changes")
+    def api_v1_sync_changes(
+        entity_type: str | None = None,
+        limit: int = 100,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return [change_to_dict(row) for row in list_history(db, user.id, entity_type, limit)]
+
+    @app.post("/api/v1/sync/push", status_code=status.HTTP_201_CREATED)
+    def api_v1_sync_push(
+        req: SyncPushRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "push synced changes")
+        if not req.entity_type.strip() or not req.entity_id.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="entity_type and entity_id must not be empty.",
+            )
+        try:
+            row = push_change(
+                db, user.id, req.entity_type.strip(), req.entity_id.strip(),
+                req.operation.strip() or "update", req.payload,
+                origin_device_id=req.origin_device_id,
+            )
+        except SyncConflict as exc:
+            # Sensitive entity, conflicting write: 409, nothing applied.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+        except SyncError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return change_to_dict(row)
+
+    @app.post("/api/v1/sync/conflicts/{change_id}/resolve")
+    def api_v1_sync_resolve(
+        change_id: int,
+        req: SyncConflictResolveRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "resolve a sync conflict")
+        try:
+            row = resolve_conflict(db, user.id, change_id, req.resolution.strip())
+        except SyncError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return change_to_dict(row)
+
+    @app.post("/api/v1/sync/restore/{change_id}", status_code=status.HTTP_201_CREATED)
+    def api_v1_sync_restore(
+        change_id: int,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "restore a synced version")
+        try:
+            row = restore_version(db, user.id, change_id)
+        except SyncError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return change_to_dict(row)
+
+    @app.get("/api/v1/sync/queue")
+    def api_v1_sync_queue(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        from database.models import SyncQueue as SyncQueueModel
+
+        rows = (
+            db.query(SyncQueueModel)
+            .filter(SyncQueueModel.user_id == user.id)
+            .order_by(SyncQueueModel.id.desc())
+            .limit(200)
+            .all()
+        )
+        return [queue_to_dict(row) for row in rows]
+
+    @app.post("/api/v1/sync/queue", status_code=status.HTTP_201_CREATED)
+    def api_v1_sync_enqueue(
+        req: SyncPushRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "queue offline work")
+        if not req.entity_type.strip() or not req.entity_id.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="entity_type and entity_id must not be empty.",
+            )
+        try:
+            row = enqueue_offline(
+                db, user.id, req.entity_type.strip(), req.entity_id.strip(),
+                req.operation.strip() or "update", req.payload,
+                device_id=req.origin_device_id,
+            )
+        except SyncError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return queue_to_dict(row)
+
+    @app.post("/api/v1/sync/queue/drain")
+    def api_v1_sync_drain(
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "drain the offline queue")
+        return drain_queue(db, user.id)
+
+    # --- Per-device sessions (T-2) -----------------------------------
+
+    @app.get("/api/v1/sessions")
+    def api_v1_sessions(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return list_sessions(db, user.id)
+
+    @app.get("/api/v1/devices")
+    def api_v1_devices(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return list_devices(db, user.id)
+
+    @app.delete("/api/v1/sessions/{session_id}")
+    def api_v1_revoke_session(
+        session_id: int,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "revoke a session")
+        # Revoking the session that IS this request logs the caller
+        # out too — that is the point of revoking it, and the response
+        # still returns normally.
+        return {"revoked": revoke_session(db, user.id, session_id)}
+
+    @app.delete("/api/v1/devices/{device_id}")
+    def api_v1_revoke_device(
+        device_id: str,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "revoke a device")
+        return {"device_id": device_id, "sessions_revoked": revoke_device(db, user.id, device_id)}
+
+    # --- Account deletion (v3 §23, T-23) — backend only ------------
+    # Two-step: request (re-authentication) → confirm (explicit final
+    # approval + re-authentication again). The UI comes in Phase 3.
+
+    @app.get("/api/v1/account/delete/status")
+    def api_v1_delete_status(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return {"pending": deletion_status(db, user.id)}
+
+    @app.post("/api/v1/account/delete/request", status_code=status.HTTP_201_CREATED)
+    def api_v1_delete_request(
+        req: AccountDeleteRequestBody,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "request account deletion")
+        if not req.password:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Password is required to verify your identity.",
+            )
+        try:
+            row = request_deletion(db, user, req.password, reason=req.reason)
+        except AccountDeletionError as exc:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
+        return {
+            "id": row.id,
+            "status": row.status,
+            "requested_at": row.requested_at.isoformat() if row.requested_at else None,
+        }
+
+    @app.post("/api/v1/account/delete/confirm")
+    def api_v1_delete_confirm(
+        req: AccountDeleteConfirmBody,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "confirm account deletion")
+        if not req.password:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Password is required to verify your identity.",
+            )
+        try:
+            summary = confirm_deletion(db, user, req.password, confirm=req.confirm)
+        except AccountDeletionError as exc:
+            status_code = (
+                status.HTTP_401_UNAUTHORIZED
+                if "incorrect" in str(exc)
+                else status.HTTP_400_BAD_REQUEST
+            )
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        return summary
+
+    @app.post("/api/v1/account/delete/cancel")
+    def api_v1_delete_cancel(
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "cancel account deletion")
+        return {"cancelled": cancel_deletion(db, user)}
 
     # --- Personas (Phase 4, plan §2) --------------------------------------
 

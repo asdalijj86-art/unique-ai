@@ -34,6 +34,15 @@ def _iso(value) -> str | None:
     return value.isoformat()
 
 
+def _as_aware(value) -> datetime | None:
+    """A datetime as timezone-aware UTC (SQLite returns naive values)."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
 def list_sessions(db: SASession, user_id: int) -> list[dict]:
     """All sessions for the user, newest first (token hashes excluded)."""
     rows = (
@@ -53,7 +62,9 @@ def list_sessions(db: SASession, user_id: int) -> list[dict]:
             "expires_at": _iso(row.expires_at),
             "revoked_at": _iso(row.revoked_at),
             "last_seen_at": _iso(row.last_seen_at),
-            "active": row.revoked_at is None and row.expires_at > datetime.now(timezone.utc),
+            "active": row.revoked_at is None
+            and (_as_aware(row.expires_at) or datetime.min.replace(tzinfo=timezone.utc))
+            > datetime.now(timezone.utc),
         }
         for row in rows
     ]
