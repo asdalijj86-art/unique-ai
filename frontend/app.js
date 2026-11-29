@@ -409,7 +409,8 @@
     $("avatarUnica").classList.toggle("active", state.activePersona === "unica");
   }
   function loadPersonas() {
-    return api("/api/personas").then(function (list) {
+    /* MP2 Phase 4: the persona list comes from the versioned surface. */
+    return api("/api/v1/personas").then(function (list) {
       if (!list) return;
       state.personas = list;
       var active = list.find(function (p) { return p.is_active; });
@@ -419,16 +420,20 @@
   }
   function switchPersona(name) {
     if (name === state.activePersona) return;
-    api("/api/personas/switch", { method: "POST", body: { persona: name } })
+    /* MP2 Phase 4: switch through the versioned endpoint. The switch
+       writes the single active_persona preference (the current
+       default = last preference, v3 §3). The conversation is KEPT:
+       the other persona continues the same conversation and the same
+       task — switching never starts a new chat or loses history. */
+    api("/api/v1/personas/switch", { method: "POST", body: { persona: name } })
       .then(function (res) {
         if (!res) return;
         state.activePersona = res.active_persona;
-        state.conversationId = null;
         markActivePersona();
         if (voice.socket && voice.socket.readyState === 1) {
           voice.socket.send(JSON.stringify({ type: "start", persona: res.active_persona }));
         }
-        addChatMessage("system", "Now talking with " + res.display_name + ". Conversation memory is shared — nothing was lost.");
+        addChatMessage("system", "Now talking with " + res.display_name + ". Same conversation continues — memory is shared, nothing was lost.");
         loadHistory();
       })
       .catch(function (err) { addChatMessage("system", "Could not switch persona: " + err.message); });
@@ -1391,6 +1396,42 @@
       }).catch(function (err) { drawerError(body, err); });
     });
   }
+
+  /* ---------- Phase 4 drawers: Assistants (UNIQUE + UNICA) ---------- */
+  /* MP2 Phase 4, v3 §3: both assistants, equally capable, shared
+     memory and conversation history. The current default is the
+     user's last preference (first run: UNICA). Switching calls the
+     versioned endpoint and keeps the open conversation going. */
+  function openPersonas() {
+    openDrawer("Assistants — UNIQUE + UNICA", function (body) {
+      phase3Note(body, "Both assistants are equally capable and share the same memory and conversation history. The current default is your last preference — switch it here, or summon the other by name in chat (“UNIQUE, …” / “یونیکا، …”).");
+      api("/api/v1/personas").then(function (list) {
+        if (!list) return;
+        list.forEach(function (persona) {
+          var h = document.createElement("h3");
+          h.textContent = persona.display_name + (persona.is_active ? " — current default" : "");
+          body.appendChild(h);
+          kvRow(body, "Voice", persona.voice.voice_id + " (" + persona.voice.provider + ", " + persona.voice.language + ")");
+          kvRow(body, "Fallback voice", persona.voice.fallback_voice_id + " (" + persona.voice.fallback_provider + ")");
+          kvRow(body, "Languages", persona.languages.join(", "));
+          kvRow(body, "Memory", persona.shared_memory ? "Shared with the other assistant" : "Not shared");
+          if (!persona.is_active) {
+            var btn = document.createElement("button");
+            btn.className = "btn btn-small";
+            btn.type = "button";
+            btn.textContent = "Switch default to " + persona.display_name;
+            btn.addEventListener("click", function () {
+              switchPersona(persona.name);
+              closeDrawer();
+            });
+            body.appendChild(btn);
+          }
+        });
+        phase3Note(body, "Live voice switching (Edge → Gemini → Piper chain, wake word, speech-to-text) arrives in Phase 7 — switching now changes which assistant answers your text chat. The voice IDs above are the voices each assistant is configured to use; no live audio is claimed here.");
+      }).catch(function (err) { drawerError(body, err); });
+    });
+  }
+
   function openSettings() {
     openDrawer("Settings", function (body) {
       api("/api/brain/providers").then(function (providers) {
@@ -2196,6 +2237,7 @@
       .catch(function (err) { alert("Unlock failed: " + err.message); });
   });
   $("integrationsBtn").addEventListener("click", openIntegrations);
+  $("personasBtn").addEventListener("click", openPersonas);
   $("voiceSettingsBtn").addEventListener("click", openVoiceSettings);
   $("settingsBtn").addEventListener("click", openSettings);
   $("logoutBtn").addEventListener("click", doLogout);
