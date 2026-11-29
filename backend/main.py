@@ -64,12 +64,15 @@ challenge_detected — never bypassed.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
+import time
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session as SASession
 
@@ -89,11 +92,13 @@ from agents.service import (
 )
 from database.models import (
     AgentTask,
+    AuditLog,
     Conversation,
     ConversationMessage,
     DistributedTask,
     Memory,
     Project,
+    Session as UserSession,
     User,
 )
 from database.session import get_db, init_db
@@ -472,6 +477,93 @@ class DistributedTaskResponse(BaseModel):
     subtasks: list[SubtaskResponse]
     created_at: str | None = None
     updated_at: str | None = None
+
+
+class SystemResourceResponse(BaseModel):
+    load_1m: float | None = None
+    load_5m: float | None = None
+    load_15m: float | None = None
+    cpu_count: int | None = None
+    memory_total_mb: int | None = None
+    memory_available_mb: int | None = None
+    memory_used_percent: float | None = None
+    disk_total_gb: float | None = None
+    disk_free_gb: float | None = None
+    disk_used_percent: float | None = None
+    uptime_seconds: int
+
+
+class SystemFeatureResponse(BaseModel):
+    available: bool
+    phase: int
+    note: str
+
+
+class SystemStatusResponse(BaseModel):
+    status: str
+    database: str
+    resources: SystemResourceResponse
+    counts: dict[str, int]
+    providers: list[ProviderResponse]
+    secrets_encrypted: bool
+    workspaces: list[dict]
+    features: dict[str, SystemFeatureResponse]
+
+
+class ActivityEntryResponse(BaseModel):
+    id: int
+    event: str
+    detail: str
+    created_at: str | None = None
+
+
+# Phase 9 (plan §6): process start time for the dashboard's uptime readout.
+_PROCESS_STARTED_AT = time.time()
+
+
+def _system_resources() -> SystemResourceResponse:
+    """Host resource readings from the standard library only (no psutil
+    in this environment): load average, /proc/meminfo, disk usage."""
+    load_1m = load_5m = load_15m = None
+    try:
+        load_1m, load_5m, load_15m = os.getloadavg()
+    except (AttributeError, OSError):
+        pass
+    mem_total = mem_available = None
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as handle:
+            for line in handle:
+                key, _, value = line.partition(":")
+                if key == "MemTotal":
+                    mem_total = int(value.split()[0]) // 1024
+                elif key == "MemAvailable":
+                    mem_available = int(value.split()[0]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    mem_used_pct = None
+    if mem_total and mem_available is not None and mem_total > 0:
+        mem_used_pct = round((mem_total - mem_available) / mem_total * 100, 1)
+    disk_total = disk_free = disk_used_pct = None
+    try:
+        usage = shutil.disk_usage(os.path.dirname(os.path.abspath(__file__)))
+        disk_total = round(usage.total / (1024**3), 1)
+        disk_free = round(usage.free / (1024**3), 1)
+        disk_used_pct = round((usage.total - usage.free) / usage.total * 100, 1)
+    except OSError:
+        pass
+    return SystemResourceResponse(
+        load_1m=load_1m,
+        load_5m=load_5m,
+        load_15m=load_15m,
+        cpu_count=os.cpu_count(),
+        memory_total_mb=mem_total,
+        memory_available_mb=mem_available,
+        memory_used_percent=mem_used_pct,
+        disk_total_gb=disk_total,
+        disk_free_gb=disk_free,
+        disk_used_percent=disk_used_pct,
+        uptime_seconds=int(time.time() - _PROCESS_STARTED_AT),
+    )
 
 
 def _client_ip(request: Request) -> str | None:
@@ -1405,6 +1497,108 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for entry in result.recalled_memories
             ],
             recent_turns=result.recent_turns,
+        )
+
+    # --- System status + activity (Phase 9, plan §6 right panel / top bar)
+    # Real readings only: stdlib resource data, live DB counts, live
+    # provider flags, live workspace states. No invented numbers.
+    @app.get("/api/system/status", response_model=SystemStatusResponse)
+    def system_status(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        now = datetime.now(timezone.utc)
+        active_sessions = (
+            db.query(UserSession)
+            .filter(
+                UserSession.revoked_at.is_(None),
+                UserSession.expires_at > now,
+            )
+            .count()
+        )
+        counts = {
+            "users": db.query(User).count(),
+            "active_sessions": active_sessions,
+            "audit_events": db.query(AuditLog).count(),
+            "conversations": db.query(Conversation).count(),
+            "memories": db.query(Memory).count(),
+            "open_agent_tasks": db.query(AgentTask)
+            .filter(AgentTask.status.in_(["pending", "running"]))
+            .count(),
+            "distributed_tasks": db.query(DistributedTask).count(),
+        }
+        db.execute(__import__("sqlalchemy").text("SELECT 1"))
+        return SystemStatusResponse(
+            status="ok",
+            database="ok",
+            resources=_system_resources(),
+            counts=counts,
+            providers=describe_providers(settings),
+            secrets_encrypted=bool(settings.secret_key),
+            workspaces=[
+                {"agent": state.get("agent"), "status": state.get("status")}
+                for state in workspace_manager.list_workspaces()
+            ],
+            features={
+                "interactive_map": SystemFeatureResponse(
+                    available=False,
+                    phase=10,
+                    note="Interactive MapLibre world map arrives in Phase 10.",
+                ),
+                "voice_conversation": SystemFeatureResponse(
+                    available=False,
+                    phase=11,
+                    note="Streaming voice conversation arrives in Phase 11.",
+                ),
+            },
+        )
+
+    @app.get("/api/system/activity", response_model=list[ActivityEntryResponse])
+    def system_activity(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+        limit: int = 20,
+    ):
+        # The security audit trail, newest first — the top bar's
+        # notifications and the right panel's security status read this.
+        rows = (
+            db.query(AuditLog)
+            .order_by(AuditLog.id.desc())
+            .limit(max(1, min(limit, 100)))
+            .all()
+        )
+        return [
+            ActivityEntryResponse(
+                id=row.id, event=row.event, detail=row.detail or "",
+                created_at=_iso(row.created_at),
+            )
+            for row in rows
+        ]
+
+    # --- Desktop dashboard (Phase 9, plan §6) ---------------------------
+    # The dashboard is plain HTML/CSS/JS in frontend/ (no build step, no
+    # npm, no dist to go stale). Served as explicit file routes — NOT a
+    # StaticFiles mount — so unknown /api paths still return a real 404
+    # instead of the dashboard page.
+    _frontend_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend"
+    )
+
+    @app.get("/", include_in_schema=False)
+    def dashboard_index():
+        return FileResponse(os.path.join(_frontend_dir, "index.html"))
+
+    @app.get("/app.js", include_in_schema=False)
+    def dashboard_script():
+        return FileResponse(
+            os.path.join(_frontend_dir, "app.js"),
+            media_type="application/javascript",
+        )
+
+    @app.get("/styles.css", include_in_schema=False)
+    def dashboard_styles():
+        return FileResponse(
+            os.path.join(_frontend_dir, "styles.css"), media_type="text/css"
         )
 
     return app

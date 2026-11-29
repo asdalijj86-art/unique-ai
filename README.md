@@ -133,12 +133,14 @@ python3 -m venv .venv
 
 ## Notes
 
-- **Old app fallback:** the previous web app (`client/` + `server/`,
-  Node/Express) is still in this branch, untouched by Phase 2 — it is the
-  runnable fallback until its replacement lands in later phases. It is
-  removed phase by phase as each replacement is built and verified
-  (see `files/master-plan-1-change-report.md` §5). The old README's API
-  notes (`/api/openai/chat`, `/api/openai/speech`, `/api/healthz`) describe
+- **Old app removal (in progress):** the previous web app is removed
+  phase by phase as each replacement is built and verified (see
+  `files/master-plan-1-change-report.md` §5). Phase 9 deleted the old
+  React front (`client/`, including the silhouette face) and replaced it
+  with the new dashboard in `frontend/`; the old Node server (`server/`)
+  remains until Phase 14's cleanup. The old app stays safe on branch
+  `stonic-feel-phase1` and in git history. The old README's API notes
+  (`/api/openai/chat`, `/api/openai/speech`, `/api/healthz`) describe
   that old Node server, not the new Python backend.
 - **Branch:** work happens on branch `master-plan-1` only. `main` and
   `stonic-feel-phase1` are never touched; nothing is pushed without the
