@@ -143,6 +143,34 @@ adds the versioned server surface under ``/api/v1/...``:
   The v1 switch writes the same ``active_persona`` preference the
   Plan 1 ``/api/personas/switch`` writes — ONE source of truth, no
   second store. First run with no preference: UNICA answers.
+Master Plan 2 v3, Phase 5 (seven agents + Central Agent Controller,
+v3 §4/§5, supplement §1/§4/§5/§6) adds the versioned agent surface
+under ``/api/v1/...`` — over the REUSED Plan 1 agent machinery
+(agents/roster, agents/service, core_brain planning/brain, the Phase 7
+task engine, the Phase 8 workspaces, Phase 13 permissions/lock):
+- GET  /api/v1/agents — the seven agents with lifecycle state
+  (running/paused/stopped), live workspace, permissions, workload
+- GET  /api/v1/agents/{name} — one agent in full, with recent tasks
+- POST /api/v1/agents/{name}/start|pause|resume|stop — owner-only
+  lifecycle control (stop needs confirm=true); paused/stopped agents
+  take no new work (409); invalid transitions → 409
+- GET  /api/v1/controller/routing — routing table (intent/capability
+  → specialist → permission) + the stated retry limit (1)
+- POST /api/v1/controller/decompose — understand + decompose a
+  request into steps with the right agents, without running it
+- POST /api/v1/controller/tasks (201) — submit to the Controller:
+  decompose, distribute by workload, bounded retry (1 reassignment),
+  result verification, one unified answer back to the persona
+- GET  /api/v1/controller/tasks (+/{id}) — tasks with progress,
+  plan, verification and handoffs
+- GET  /api/v1/controller/handoffs — the handoff trace (audit-backed)
+- GET  /api/v1/controller/tools + POST /api/v1/controller/tools/{tool}/call
+  — the permission-checked tool registry (supplement §5)
+- POST /api/v1/controller/restore — restart restore on demand (also
+  runs automatically at app startup for every user)
+- POST /api/security/emergency-stop now also stops all seven agents
+  (persisted; they stay stopped after unlock until the owner starts
+  them again).
 All existing ``/api/...`` routes keep working unchanged — the v1
 surface is additive, never a breaking rename.
 """
@@ -172,6 +200,14 @@ from core_brain.brain import BrainError, CoreBrain
 from core_brain.providers import describe_providers, provider_chain
 from agents.roster import get_agent as get_agent_definition
 from agents.roster import is_valid_agent
+from agents.control import (
+    AgentControlTransitionError,
+    AgentNotRunnable,
+    agent_states,
+    get_agent_state,
+    set_agent_state,
+    stop_all_agents,
+)
 from agents.service import (
     AgentLocked,
     AgentNotFound,
@@ -179,6 +215,21 @@ from agents.service import (
     AgentService,
     AgentValidationError,
     task_to_dict,
+)
+from agents.tool_registry import (
+    PermissionCheckedToolRegistry,
+    ToolCallFailed,
+    ToolNotFound,
+    ToolPermissionDenied,
+    ToolTimeout,
+    list_tool_entries,
+)
+from controller.service import (
+    AgentController,
+    ControllerNotFound,
+    ControllerValidationError,
+    restore_interrupted_tasks,
+    routing_table,
 )
 from database.models import (
     AgentTask,
@@ -198,6 +249,7 @@ from task_engine.engine import (
     EngineLockedError,
     EngineValidationError,
     TaskEngine,
+    TaskEngineError,
     distributed_task_to_dict,
 )
 from memory.service import (
@@ -679,6 +731,90 @@ class DistributedTaskResponse(BaseModel):
     subtasks: list[SubtaskResponse]
     created_at: str | None = None
     updated_at: str | None = None
+
+
+# --- Master Plan 2 v3, Phase 5 (seven agents + Controller) ------------
+class V1AgentResponse(BaseModel):
+    """One agent on the versioned surface: identity + scope (from the
+    roster), lifecycle state (running/paused/stopped), live workload,
+    its own workspace, and its own permission set."""
+
+    name: str
+    specialty: str
+    specialty_capability: str
+    description: str
+    capabilities: list[str]
+    # idle/working while running; "paused"/"stopped" while halted.
+    status: str
+    control_state: str
+    open_task_count: int
+    workspace: dict = {}
+    permissions: dict[str, bool] = {}
+    recent_tasks: list[AgentTaskResponse] = []
+
+
+class AgentControlRequest(BaseModel):
+    """Lifecycle actions. ``confirm`` is required ONLY for stop
+    (halting an agent); start/pause/resume accept an empty body."""
+
+    confirm: bool = False
+
+
+class ControllerPlanStepResponse(BaseModel):
+    index: int | None = None
+    title: str
+    agent: str
+    depends_on: list[int] = []
+    status: str = ""
+
+
+class ControllerTaskResponse(DistributedTaskResponse):
+    """A Controller task: the distributed task + its plan steps, the
+    result verification before delivery, the handoffs that happened
+    on it, and the stated retry limit."""
+
+    plan: list[ControllerPlanStepResponse] = []
+    verification: dict = {}
+    handoffs: list[dict] = []
+    retry_limit: int = 1
+    max_attempts_per_subtask: int = 2
+
+
+class HandoffResponse(BaseModel):
+    id: int
+    event: str
+    task_id: int | None = None
+    distributed_task_id: int | None = None
+    from_agent: str
+    to_agent: str
+    reason: str = ""
+    detail: str = ""
+    created_at: str | None = None
+
+
+class ControllerSubmitRequest(BaseModel):
+    # Validated manually (not with min_length) so bad input is a 400,
+    # not a 422 — the controller API promises 400 for bad input.
+    request: str = Field(default="")
+    persona: str | None = Field(default=None, max_length=16)
+
+
+class DecomposeRequest(BaseModel):
+    request: str = Field(default="")
+
+
+class ToolCallRequest(BaseModel):
+    # Optional: which agent the call is for (its permission is then
+    # required). An X-Agent-Name header, when present, wins and must
+    # match this value.
+    agent: str | None = Field(default=None, max_length=16)
+    args: dict = Field(default_factory=dict)
+
+
+class ToolCallResponse(BaseModel):
+    tool: str
+    agent: str | None = None
+    result: str
 
 
 class SystemResourceResponse(BaseModel):
@@ -1222,6 +1358,29 @@ def _run_brain_chat_turn(
     )
 
 
+def _restore_all_users() -> None:
+    """Startup restore (Master Plan 2 v3, Phase 5, supplement §4):
+    repair what a restart interrupted, for every user — running rows
+    become honest failures, parents are recomputed, open work is left
+    open (see controller.service.restore_interrupted_tasks). Runs
+    once at app startup. Best-effort by design: a restore failure
+    must never stop the app from starting — it is printed, and the
+    owner can re-run it via POST /api/v1/controller/restore."""
+    try:
+        from database.session import get_session_factory
+
+        factory = get_session_factory()
+        db = factory()
+        try:
+            user_ids = [row.id for row in db.query(User).all()]
+            for user_id in user_ids:
+                restore_interrupted_tasks(db, user_id)
+        finally:
+            db.close()
+    except Exception as exc:  # never block startup on restore
+        print(f"[startup restore] skipped: {exc}")
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     # Phase 8 (plan §5): one workspace manager per app instance. It
@@ -1242,6 +1401,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         init_db(settings)
+        # Phase 5 (supplement §4): restore persisted task state after
+        # a restart — before serving any request.
+        _restore_all_users()
         try:
             yield
         finally:
@@ -2188,6 +2350,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=status.HTTP_423_LOCKED, detail=str(exc)
             ) from exc
+        except AgentNotRunnable as exc:
+            # Phase 5 (v3 §5, supplement §4): a paused/stopped agent
+            # takes no new work.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+            ) from exc
         except AgentValidationError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         return AgentTaskRunResponse(**task_to_dict(row))
@@ -2236,6 +2404,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except EngineValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        except TaskEngineError as exc:
+            # Phase 5 (v3 §5, supplement §4): no agent is available —
+            # every agent is paused/stopped, or none holds the needed
+            # permission. A conflict, not a server error.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail=str(exc)
             ) from exc
         return _distributed_task_response(engine, row)
 
@@ -2368,6 +2543,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=status.HTTP_423_LOCKED, detail=str(exc)
             ) from exc
+        except AgentNotRunnable as exc:
+            # Phase 5 (v3 §5, supplement §4): a paused/stopped agent's
+            # workspace takes no new work.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+            ) from exc
         except WorkspaceError as exc:
             raise _workspace_error_to_http(exc) from exc
         except AgentValidationError as exc:
@@ -2465,6 +2646,309 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ip_address=_client_ip(request),
         )
         return {"closed": open_before, "count": len(open_before)}
+
+    # --- Master Plan 2 v3, Phase 5: seven agents + Central Agent Controller
+    # (v3 §4/§5, supplement §1/§4/§5/§6) -------------------------------
+    # Versioned surface over the REUSED Plan 1 machinery (agents/roster,
+    # agents/service, core_brain planning/brain, the Phase 7 task engine,
+    # the Phase 8 workspaces, Phase 13 permissions/lock). Reads need any
+    # authenticated user (scoped to the caller); every mutation is
+    # owner-only, refuses with 423 while the Master Lock is on, and
+    # refuses agent contexts on the control surfaces (agents can never
+    # change their own state or permissions).
+
+    def _v1_agent_response(
+        user: User, db: SASession, name: str
+    ) -> V1AgentResponse:
+        definition = _agent_or_404(name)
+        service = _agents_service(user, db, settings)
+        info = service.status_for(definition.name)
+        control_state = get_agent_state(db, user.id, definition.name)
+        # While halted the lifecycle state IS the status; while running
+        # it is the workload (idle/working) from the open-task rows.
+        status = control_state if control_state != "running" else info["status"]
+        recent = service.task_history(agent_name=definition.name, limit=10)
+        return V1AgentResponse(
+            **definition.as_dict(status=status, open_task_count=info["open_task_count"]),
+            control_state=control_state,
+            workspace=workspace_manager.status(definition.name),
+            permissions=get_agent_permissions(db, user.id, definition.name),
+            recent_tasks=[_agent_task_response(row) for row in recent],
+        )
+
+    @app.get("/api/v1/agents", response_model=list[V1AgentResponse])
+    def list_v1_agents_route(
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        states = agent_states(db, user.id)
+        service = _agents_service(user, db, settings)
+        out: list[V1AgentResponse] = []
+        for agent in service.roster():
+            info = service.status_for(agent.name)
+            control_state = states[agent.name]
+            status = control_state if control_state != "running" else info["status"]
+            out.append(
+                V1AgentResponse(
+                    **agent.as_dict(status=status, open_task_count=info["open_task_count"]),
+                    control_state=control_state,
+                    workspace=workspace_manager.status(agent.name),
+                    permissions=get_agent_permissions(db, user.id, agent.name),
+                )
+            )
+        return out
+
+    @app.get("/api/v1/agents/{name}", response_model=V1AgentResponse)
+    def get_v1_agent_route(
+        name: str,
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        return _v1_agent_response(user, db, name)
+
+    def _do_agent_lifecycle(
+        name: str,
+        action: str,
+        req: AgentControlRequest | None,
+        request: Request,
+        user: User,
+        db: SASession,
+    ) -> V1AgentResponse:
+        definition = _agent_or_404(name)
+        _reject_agent_context(
+            request, db, user, f"{action} agent {definition.name}"
+        )
+        if action == "stop" and (req is None or req.confirm is not True):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Stopping an agent requires explicit confirmation: pass confirm=true.",
+            )
+        try:
+            set_agent_state(
+                db,
+                user.id,
+                definition.name,
+                action,
+                by=user.username,
+                ip_address=_client_ip(request),
+            )
+        except AgentControlTransitionError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+            ) from exc
+        return _v1_agent_response(user, db, definition.name)
+
+    @app.post("/api/v1/agents/{name}/start", response_model=V1AgentResponse)
+    def start_v1_agent_route(
+        name: str,
+        request: Request,
+        req: AgentControlRequest | None = None,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return _do_agent_lifecycle(name, "start", req, request, user, db)
+
+    @app.post("/api/v1/agents/{name}/pause", response_model=V1AgentResponse)
+    def pause_v1_agent_route(
+        name: str,
+        request: Request,
+        req: AgentControlRequest | None = None,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return _do_agent_lifecycle(name, "pause", req, request, user, db)
+
+    @app.post("/api/v1/agents/{name}/resume", response_model=V1AgentResponse)
+    def resume_v1_agent_route(
+        name: str,
+        request: Request,
+        req: AgentControlRequest | None = None,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return _do_agent_lifecycle(name, "resume", req, request, user, db)
+
+    @app.post("/api/v1/agents/{name}/stop", response_model=V1AgentResponse)
+    def stop_v1_agent_route(
+        name: str,
+        request: Request,
+        req: AgentControlRequest | None = None,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return _do_agent_lifecycle(name, "stop", req, request, user, db)
+
+    # --- Central Agent Controller (v3 §5) -------------------------------
+
+    @app.get("/api/v1/controller/routing")
+    def controller_routing_route(user: User = Depends(_current_user)):
+        return routing_table()
+
+    @app.post("/api/v1/controller/decompose")
+    def controller_decompose_route(
+        req: DecomposeRequest,
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        controller = AgentController(db, user.id, settings=settings)
+        try:
+            return controller.decompose(req.request)
+        except ControllerValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+
+    @app.post(
+        "/api/v1/controller/tasks",
+        response_model=ControllerTaskResponse,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def controller_submit_route(
+        req: ControllerSubmitRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        if req.persona is not None and not is_valid_persona(req.persona.strip().lower()):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="persona must be 'unique' or 'unica'.",
+            )
+        # Phase 13: an agent context submitting Controller work needs
+        # the "tasks" permission (same as /api/tasks/distribute); the
+        # engine enforces per-subtask permissions itself (and the
+        # Master Lock, via _mutating_owner above).
+        _agent_permission(request, db, user, "tasks", "submit a controller task")
+        controller = AgentController(db, user.id, settings=settings)
+        try:
+            return ControllerTaskResponse(
+                **controller.submit(
+                    req.request,
+                    persona=(req.persona or "unica").strip().lower(),
+                )
+            )
+        except ControllerValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        except EngineLockedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_423_LOCKED, detail=str(exc)
+            ) from exc
+        except EngineValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        except TaskEngineError as exc:
+            # No agent is available (all paused/stopped, or none holds
+            # the needed permission) — a conflict, not a server error.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+            ) from exc
+
+    @app.get("/api/v1/controller/tasks", response_model=list[ControllerTaskResponse])
+    def controller_list_tasks_route(
+        limit: int = 50,
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        controller = AgentController(db, user.id, settings=settings)
+        return [
+            ControllerTaskResponse(**entry)
+            for entry in controller.list_tasks(limit=limit)
+        ]
+
+    @app.get("/api/v1/controller/tasks/{task_id}", response_model=ControllerTaskResponse)
+    def controller_get_task_route(
+        task_id: int,
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        controller = AgentController(db, user.id, settings=settings)
+        try:
+            return ControllerTaskResponse(**controller.get_task(task_id))
+        except ControllerNotFound as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+            ) from exc
+
+    @app.get("/api/v1/controller/handoffs", response_model=list[HandoffResponse])
+    def controller_handoffs_route(
+        task_id: int | None = None,
+        limit: int = 50,
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        controller = AgentController(db, user.id, settings=settings)
+        return [
+            HandoffResponse(**entry)
+            for entry in controller.handoffs(task_id=task_id, limit=limit)
+        ]
+
+    @app.get("/api/v1/controller/tools")
+    def controller_tools_route(user: User = Depends(_current_user)):
+        return {"tools": [entry.as_dict() for entry in list_tool_entries()]}
+
+    @app.post("/api/v1/controller/tools/{tool}/call", response_model=ToolCallResponse)
+    def controller_tool_call_route(
+        tool: str,
+        req: ToolCallRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        if req.agent is not None and not is_valid_agent(req.agent.strip()):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unknown agent {req.agent!r}.",
+            )
+        header_agent = _agent_header(request)
+        body_agent = req.agent.strip().upper() if req.agent else None
+        if header_agent is not None and body_agent is not None and body_agent != header_agent:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Agent {header_agent} cannot call tools as {body_agent}.",
+            )
+        agent = header_agent or body_agent
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        registry = PermissionCheckedToolRegistry(documents_base_dir=repo_root)
+        try:
+            result = registry.call(
+                db,
+                user.id,
+                tool,
+                args=req.args,
+                agent_name=agent,
+                is_owner=user.is_owner,
+                ip_address=_client_ip(request),
+            )
+        except ToolNotFound as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+            ) from exc
+        except ToolPermissionDenied as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)
+            ) from exc
+        except ToolTimeout as exc:
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=str(exc)
+            ) from exc
+        except ToolCallFailed as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+        return ToolCallResponse(tool=tool, agent=agent, result=str(result))
+
+    @app.post("/api/v1/controller/restore")
+    def controller_restore_route(
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "restore interrupted tasks")
+        controller = AgentController(db, user.id, settings=settings)
+        return controller.restore()
 
     # --- Core Brain (Phase 3, plan §8) -----------------------------------
 
@@ -3066,7 +3550,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ]
         # Stop every agent session first, then engage the lock — the
         # lock is what stops new work from starting afterwards.
+        # Phase 5 (v3 §5, supplement §4): the stop also halts all
+        # seven agents themselves (persisted lifecycle state). They
+        # stay stopped after unlock until the owner starts them again
+        # — a restart or an unlock never silently restarts them.
         workspace_manager.close_all()
+        stopped_agents = stop_all_agents(
+            db, user.id, by=user.username, ip_address=_client_ip(request)
+        )
         state = lock_app(db, user.id, locked_by=user.username, ip_address=_client_ip(request))
         return {
             "locked": True,
@@ -3074,9 +3565,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "locked_by": state["locked_by"],
             "workspaces_closed": open_before,
             "workspaces_closed_count": len(open_before),
+            "agents_stopped": stopped_agents,
+            "agents_stopped_count": len(stopped_agents),
             "message": (
                 "Master Lock engaged: all agent sessions stopped, all "
-                "workspaces closed, mutating APIs locked."
+                "agents halted, all workspaces closed, mutating APIs locked."
             ),
         }
 
