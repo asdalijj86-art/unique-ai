@@ -135,6 +135,14 @@ adds the versioned server surface under ``/api/v1/...``:
 - POST /api/v1/account/delete/request|confirm|cancel + GET status —
   two-step account deletion: re-authentication + explicit final
   approval (v3 §23, T-23). Backend only; the UI comes in Phase 3.
+- GET  /api/v1/personas, GET /api/v1/personas/current,
+  POST /api/v1/personas/switch — the persona surface, versioned
+  (Master Plan 2 v3, Phase 4, v3 §3, T-3/T-4): both personas with
+  their configured voice IDs, which is active (= the current
+  default, the user's last preference), and the owner-only switch.
+  The v1 switch writes the same ``active_persona`` preference the
+  Plan 1 ``/api/personas/switch`` writes — ONE source of truth, no
+  second store. First run with no preference: UNICA answers.
 All existing ``/api/...`` routes keep working unchanged — the v1
 surface is additive, never a breaking rename.
 """
@@ -201,7 +209,12 @@ from memory.service import (
     import_memory,
     make_backup,
 )
-from personalities import get_persona, is_valid_persona, list_personas
+from personalities import (
+    detect_name_invocation,
+    get_persona,
+    is_valid_persona,
+    list_personas,
+)
 from personalities.service import get_active_persona, set_active_persona
 from security.audit import write_audit_log
 from security.auth import AuthError, get_user_from_token, login, logout, register_user
@@ -312,8 +325,13 @@ class LoginResponse(BaseModel):
 class BrainChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=10000)
     conversation_id: int | None = None
-    # Optional: when omitted, the user's ACTIVE persona answers (default
-    # UNICA until switched). An explicit value selects that persona.
+    # Optional: when omitted, the user's ACTIVE persona answers — the
+    # last preference (first-run default UNICA until switched). An
+    # explicit value selects that persona for this turn only.
+    # A message that names the other assistant (MP2 Phase 4,
+    # ``personalities/invocation.py``) also reaches it: a switch
+    # request ("switch to UNIQUE") changes the stored default, a
+    # leading address ("UNIQUE, …") answers for this turn only.
     persona: str | None = Field(default=None, max_length=16)
 
 
@@ -1328,6 +1346,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def me(user: User = Depends(_current_user)):
         return user
 
+    def _do_persona_switch(
+        db: SASession, user: User, request: Request, name: str | None
+    ) -> tuple[str, str]:
+        """The ONE persona-switch implementation, shared by the Plan 1
+        ``POST /api/personas/switch`` and the versioned
+        ``POST /api/v1/personas/switch`` (MP2 Phase 4, v3 §3).
+
+        Validates the name (400 for an unknown persona), writes exactly
+        ONE preference row — ``active_persona`` — and audits the switch
+        (``persona_switch`` event). Conversations, messages and agent
+        tasks are never touched, so switching is lossless by design.
+        Returns ``(previous, active)``. Callers enforce owner-only +
+        Master Lock through their dependencies.
+        """
+        candidate = (name or "").strip().lower()
+        if not is_valid_persona(candidate):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="persona must be 'unique' or 'unica'.",
+            )
+        previous = get_active_persona(db, user.id)
+        active = set_active_persona(db, user.id, candidate)
+        write_audit_log(
+            db,
+            event="persona_switch",
+            user_id=user.id,
+            detail=f"Active persona switched from {previous} to {active}.",
+            ip_address=_client_ip(request),
+        )
+        return previous, active
+
     # --- Master Plan 2 v3, Phase 2 (cloud base): /api/v1/* ----------
     # The versioned server boundary. Server owns orchestration,
     # agents, accounts, shared memory, DB, sync, tasks, scheduling,
@@ -1599,6 +1648,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _reject_agent_context(request, db, user, "cancel account deletion")
         return {"cancelled": cancel_deletion(db, user)}
 
+    # --- Personas, versioned (MP2 Phase 4, v3 §3, T-3/T-4) ------------
+    # The same persona surface as the Plan 1 ``/api/personas`` routes
+    # below, on the versioned ``/api/v1`` boundary the Phase 3
+    # dashboard uses. Same response shapes, same single source of
+    # truth: the v1 switch writes the same ``active_persona``
+    # preference row (see ``_do_persona_switch``) — there is no second
+    # store, so the old endpoints and v1 can never disagree about
+    # which persona is active. ``is_active`` is the CURRENT default
+    # (the user's last preference); ``is_default`` marks the FIRST-RUN
+    # default (UNICA), which applies only before any preference
+    # exists. First run with no preference: UNICA answers.
+
+    @app.get("/api/v1/personas", response_model=list[PersonaResponse])
+    def api_v1_list_personas(
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        active = get_active_persona(db, user.id)
+        return [_persona_response(p.name, active) for p in list_personas()]
+
+    @app.get("/api/v1/personas/current", response_model=PersonaResponse)
+    def api_v1_current_persona(
+        user: User = Depends(_current_user),
+        db: SASession = Depends(get_db),
+    ):
+        active = get_active_persona(db, user.id)
+        return _persona_response(active, active)
+
+    @app.post("/api/v1/personas/switch", response_model=SwitchPersonaResponse)
+    def api_v1_switch_persona(
+        req: SwitchPersonaRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        # Only the owner may switch — never an agent context, never
+        # while the Master Lock is on (423 via _mutating_owner).
+        _reject_agent_context(request, db, user, "switch the active persona")
+        if not user.is_owner:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the owner may switch the active persona.",
+            )
+        previous, active = _do_persona_switch(db, user, request, req.persona)
+        return SwitchPersonaResponse(
+            active_persona=active,
+            display_name=get_persona(active).display_name,
+            previous_persona=previous,
+        )
+
     # --- Personas (Phase 4, plan §2) --------------------------------------
 
     def _persona_response(name: str, active: str) -> PersonaResponse:
@@ -1661,23 +1760,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only the owner may switch the active persona.",
             )
-        name = (req.persona or "").strip().lower()
-        if not is_valid_persona(name):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="persona must be 'unique' or 'unica'.",
-            )
-        previous = get_active_persona(db, user.id)
-        active = set_active_persona(db, user.id, name)
-        # Switching writes ONE preference row only — conversations,
-        # messages and agent tasks are untouched (lossless by design).
-        write_audit_log(
-            db,
-            event="persona_switch",
-            user_id=user.id,
-            detail=f"Active persona switched from {previous} to {active}.",
-            ip_address=_client_ip(request),
-        )
+        # One implementation, shared with POST /api/v1/personas/switch
+        # (MP2 Phase 4): same preference row, same audit event.
+        previous, active = _do_persona_switch(db, user, request, req.persona)
         return SwitchPersonaResponse(
             active_persona=active,
             display_name=get_persona(active).display_name,
@@ -2400,8 +2485,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # is on, and an agent context may never chat as the owner.
         _reject_agent_context(request, db, user, "chat as the owner")
         # Resolve the answering persona: an explicit value selects that
-        # persona (400 if unknown); when omitted, the user's ACTIVE persona
-        # answers — UNICA by default, UNIQUE after a switch.
+        # persona for this turn only (400 if unknown) and never changes
+        # the stored default. Otherwise, a message that names the other
+        # assistant reaches it (MP2 Phase 4, v3 §3): a switch request
+        # ("switch to UNIQUE", "یونیکا کو بلاؤ", bare "UNIQUE") answers
+        # as the named persona AND persists it as the new default; a
+        # leading address ("UNIQUE, …", "یونیکا، …") answers as the
+        # named persona for this turn only. Anything else is answered
+        # by the active persona — the last preference (first-run
+        # default UNICA until switched).
         if req.persona is not None:
             persona = req.persona.strip().lower()
             if not is_valid_persona(persona):
@@ -2410,7 +2502,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     detail="persona must be 'unique' or 'unica'.",
                 )
         else:
-            persona = get_active_persona(db, user.id)
+            invocation = detect_name_invocation(req.message)
+            if invocation is not None and invocation.kind == "switch":
+                _, persona = _do_persona_switch(
+                    db, user, request, invocation.persona
+                )
+            elif invocation is not None:
+                persona = invocation.persona
+            else:
+                persona = get_active_persona(db, user.id)
         # One brain turn — memory recall, provider call, persistence —
         # shared with the Phase 11 voice WebSocket (see _run_brain_chat_turn).
         return _run_brain_chat_turn(

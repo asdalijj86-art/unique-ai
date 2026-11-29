@@ -4,7 +4,12 @@ Which persona is active is a per-user preference, stored in the Phase 2
 ``preferences`` table under the key ``active_persona`` (unique per user).
 Switching only changes that one preference row — conversations, messages
 and agent tasks are never touched, so switching is lossless by
-construction. The default is UNICA when no preference exists yet.
+construction. The persisted preference IS the default (Master Plan 2
+v3 §3: the default assistant is the user's last preference); UNICA is
+the first-run default only, answering until the user picks otherwise.
+The ``active_persona`` row also syncs across devices through the
+Phase 2 sync layer (``preference`` is an appliable sync entity), so
+the default follows the account, not one device.
 """
 
 from __future__ import annotations
@@ -20,9 +25,10 @@ ACTIVE_PERSONA_KEY = "active_persona"
 def get_active_persona(db: SASession, user_id: int) -> str:
     """The user's active persona name (``"unique"`` / ``"unica"``).
 
-    Returns the default (UNICA) when the user has never switched.
-    A stored value that no longer names a persona (defensive only —
-    ``set_active_persona`` validates) falls back to the default too.
+    Returns the first-run default (UNICA) when the user has never
+    switched. A stored value that no longer names a persona (defensive
+    only — ``set_active_persona`` validates) falls back to the default
+    too.
     """
     row = (
         db.query(Preference)

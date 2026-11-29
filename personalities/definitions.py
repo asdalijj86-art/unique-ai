@@ -3,8 +3,10 @@
 Two equally intelligent AI personalities:
 
 - **UNIQUE** — male, friendly, loving, natural and helpful.
-- **UNICA** — female, friendly, loving, natural and helpful (the default —
-  the same role the old default held).
+- **UNICA** — female, friendly, loving, natural and helpful (first-run
+  default — Master Plan 2 v3 §3: the default is the user's last
+  preference, so UNICA answers only until the user picks otherwise;
+  the old rule "UNICA is always the default" does NOT survive).
 
 Both share the same conversation context and long-term memory, both can
 coordinate all seven agents (ORION, NOVA, PIXEL, ATLAS, NEXUS, QUANTUM,
@@ -42,6 +44,10 @@ AGENT_NAMES: tuple[str, ...] = (
 # Languages both personas understand (plan §2).
 LANGUAGES: tuple[str, ...] = ("Urdu", "English", "Roman Urdu")
 
+# First-run default ONLY (MP2 v3 §3): the default assistant is the
+# user's last preference, persisted as the ``active_persona``
+# preference. "unica" is what answers before the user has ever picked
+# a persona; it is not a permanent default.
 DEFAULT_PERSONA = "unica"
 
 
@@ -82,6 +88,10 @@ class PersonaDefinition:
     system_prompt: str  # sent to the LLM for every chat turn as this persona
     languages: tuple[str, ...] = LANGUAGES
     voice: VoiceConfig | None = None
+    # ``is_default`` marks the FIRST-RUN default (UNICA) — the persona
+    # that answers before the user has ever picked one. It is not a
+    # permanent default: under MP2 v3 §3 the default is the user's last
+    # preference, i.e. whichever persona is currently active.
     is_default: bool = False
     # Memory scoping (plan §2 + §9): conversation context and long-term
     # memory are SHARED between the two personas; each persona also keeps
@@ -177,8 +187,9 @@ UNICA = PersonaDefinition(
     gender="female",
     description=(
         "UNICA — the female AI personality of UNIQUE AI. Friendly, loving, "
-        "natural and helpful. The default persona. Understands Urdu, English "
-        "and Roman Urdu."
+        "natural and helpful. First-run default: she answers before the "
+        "user picks a persona (MP2 v3 §3 — the default is the user's last "
+        "preference). Understands Urdu, English and Roman Urdu."
     ),
     system_prompt=(
         "You are UNICA, a friendly, loving, natural and helpful female AI assistant. "
@@ -233,12 +244,18 @@ def get_persona(name: str | None) -> PersonaDefinition:
 
 
 def list_personas() -> list[PersonaDefinition]:
-    """Both personas, default (UNICA) first."""
+    """Both personas, first-run default (UNICA) first."""
     return sorted(_PERSONAS.values(), key=lambda p: (not p.is_default, p.name))
 
 
 def default_persona() -> PersonaDefinition:
-    """The default persona: UNICA."""
+    """The first-run default persona: UNICA.
+
+    Applies only when no ``active_persona`` preference exists yet.
+    Under MP2 v3 §3 the default is the user's last preference, so
+    after any switch the persisted preference — not this function —
+    decides who answers.
+    """
     return UNICA
 
 
