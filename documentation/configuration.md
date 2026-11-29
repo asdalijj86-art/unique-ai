@@ -14,7 +14,7 @@ instead of pretending to work.
 | Variable | Default | Required? | What it does |
 |---|---|---|---|
 | `UNIQUE_AI_SECRET_KEY` | *(none)* | **Yes** — for encrypted secrets + encrypted backups | Fernet key (base64 urlsafe 32-byte key) used to encrypt stored API keys/secrets and full-app backups. Generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Without it, encrypt/decrypt raise an error instead of storing plaintext, and backups are honestly plaintext (`"encrypted": false`). **If this key is lost, encrypted backups cannot be decrypted — see `documentation/backup-recovery.md`.** |
-| `DATABASE_URL` | `sqlite:///./database/unique_ai.db` | No | SQLAlchemy URL. SQLite first (plan §9). For PostgreSQL later: `postgresql+psycopg2://user:password@host:5432/unique_ai` (add `psycopg2` to requirements first). Changing only this variable switches the database — the models use no SQLite-only features. Create the tables with `.venv/bin/python -m database.init_db` after changing it. |
+| `DATABASE_URL` | `sqlite:///./database/unique_ai.db` | No | SQLAlchemy URL. SQLite first (plan §9) — the default when unset. For the managed PostgreSQL central database (Master Plan 2 v3, Phase 2, user decision 1): `postgresql://user:password@host:5432/unique_ai` (Neon Free Tier; `psycopg2-binary` is pinned in `backend/requirements.txt`). Changing only this variable switches the database — the models use no SQLite-only features. Create/upgrade the tables with `.venv/bin/python -m database.init_db` after changing it (runs the versioned migrations, `database/migrations.py`). No real Neon account is created by the code — the owner creates it. See `documentation/cloud-base.md` §2. |
 | `UNIQUE_AI_HOST` | `127.0.0.1` | No | Backend bind address. Keep `127.0.0.1` — the app is a desktop app, never exposed on the LAN. |
 | `UNIQUE_AI_PORT` | `8000` | No | Backend port (Option B / `start-desktop.sh`). The Electron app picks a free port itself unless this is set. |
 | `UNIQUE_AI_SESSION_HOURS` | `72` | No | Login session lifetime in hours. |
@@ -127,3 +127,19 @@ offline, the map panel reports the failure honestly. See
 - Logout revokes the session; expired or revoked tokens are rejected.
 - Every auth event (register, login success/failure, logout) is written
   to the `audit_logs` table.
+
+## Cloud base (Master Plan 2 v3, Phase 2)
+
+| Variable | Default | Required? | What it does |
+|---|---|---|---|
+| `CLOUDFLARE_PAGES_URL` | *(empty)* | No | Public URL of the Cloudflare Pages deployment (when the web app/PWA is deployed in Phase 3). Presence marks Cloudflare as `configured` in `GET /api/v1/cloud/status`; empty = `needs-credentials`, local work unaffected. |
+| `CLOUDFLARE_R2_BUCKET` | *(empty)* | No | R2 bucket name for backup storage (free tier: 10 GB). Presence marks R2 as `configured`. |
+| `UPTIME_ROBOT_MONITOR_URL` | *(empty)* | No | URL of the UptimeRobot monitor for the deployed server (free tier: 50 monitors, 5-minute checks). Presence marks UptimeRobot as `configured`. |
+
+Free-only, always: no variable here activates or pays for anything.
+Free servers sleep and there is **no true 24/7 on the free tier**
+(see `documentation/cloud-base.md` §4). Per-device sessions
+(`GET /api/v1/devices`, `DELETE /api/v1/devices/{id}`) and the
+two-step account deletion (`POST /api/v1/account/delete/request` →
+`confirm`) are documented in `documentation/cloud-base.md` §5–§6 and
+`documentation/security.md`.

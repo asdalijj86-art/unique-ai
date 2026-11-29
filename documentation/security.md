@@ -389,6 +389,29 @@ permission / agent-context attempt, 400 missing confirmation or bad
 input, 404 unknown agent/credential/conversation, 423 Master Lock
 on, 409 (integrations only, unchanged).
 
+## Cloud base additions (Master Plan 2 v3, Phase 2)
+
+- **Per-device sessions** (`security/devices.py`, `/api/v1/sessions`,
+  `/api/v1/devices`): login accepts optional `device_id` /
+  `device_name`; the owner lists sessions/devices and revokes one
+  session or one whole device (immediate). Token hashes are never
+  returned. See `documentation/cloud-base.md` §6.
+- **Account deletion** (`security/account_deletion.py`,
+  `/api/v1/account/delete/*`): two-step — request (password
+  re-authentication) → confirm (explicit final approval +
+  re-authentication again). Wrong password = 401, nothing deleted;
+  missing `confirm=true` = 400. Deleted: memories, conversations,
+  preferences, projects, tasks, sessions, permissions, WebAuthn
+  credentials. **Retained:** the anonymised deletion-request record
+  (username hash only) and the audit trail with `user_id` → NULL.
+  Exported backup files are NOT touched. Backend only — the UI
+  comes in Phase 3.
+- **Sync conflicts** (`database/sync.py`): sensitive entities
+  (`account`, `security`, `agent_permissions`,
+  `account_deletion`) are never overwritten by last-write-wins — a
+  conflicting write is stored as `conflicted` (HTTP 409) until the
+  owner resolves it explicitly.
+
 ## Files
 
 - `security/permissions.py` — permission set, capability map,

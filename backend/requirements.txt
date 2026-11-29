@@ -4,6 +4,10 @@
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
 SQLAlchemy==2.0.36
+# Master Plan 2 v3, Phase 2 (cloud base): PostgreSQL driver for the
+# managed-Neon central database. SQLite (the default) needs no
+# driver; install this before pointing DATABASE_URL at PostgreSQL.
+psycopg2-binary==2.9.10
 argon2-cffi==23.1.0
 cryptography==44.0.0
 python-dotenv==1.0.1

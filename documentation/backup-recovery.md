@@ -29,6 +29,14 @@ Save the downloaded file somewhere safe **outside this machine**
 (a USB stick, a second computer, cloud storage you trust). A backup
 that lives only on the same disk as the app dies with that disk.
 
+**Command-line alternative (Master Plan 2 v3, Phase 2, T-38):**
+`scripts/cloud_backup.py` — `backup --out FILE` writes the same
+envelope plus source provenance (`git_head`, `schema_version`);
+`verify --in FILE` checks it decrypts + validates without changing
+anything; `restore --in FILE --confirm` restores it (`--mode merge`
+default / `replace`). Full source backup is via git (every phase is
+a saved version). See `documentation/cloud-base.md` §7.
+
 - **Encrypted (`"encrypted": true`)** when `UNIQUE_AI_SECRET_KEY`
   is set — the whole document is Fernet-encrypted. This is the
   normal case.
