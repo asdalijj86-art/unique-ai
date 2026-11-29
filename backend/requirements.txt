@@ -19,6 +19,9 @@ pytest==8.3.4
 # (In this VM the stock downloader fails — see documentation/workspaces.md
 # for the manual download + extract that was used instead.)
 playwright==1.49.1
+# Master Plan 2 v3, Phase 6 (v3 §6): multipart file upload into an
+# agent's workspace uploads directory (FastAPI UploadFile needs it).
+python-multipart==0.0.20
 # Phase 11 (plan §10): real voice conversation system.
 # Primary TTS (Edge TTS, free, no key) — the package's protocol helpers
 # are reused by voice/edge_tts_client.py; its own transport is NOT used

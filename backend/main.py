@@ -187,7 +187,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session as SASession
@@ -304,6 +304,7 @@ from browser.manager import (
     WorkspaceError,
     WorkspaceManager,
     WorkspaceValidationError,
+    _safe_filename,
 )
 from cloud.providers import free_tier_summary, provider_statuses
 from cloud.wake import describe_sleep_behaviour, measure_wake
@@ -699,6 +700,11 @@ class WorkspaceResponse(BaseModel):
     recovery_status: str
     screenshot_count: int
     profile_dir: str
+    # Phase 6 (v3 §6): shared results, downloads, uploads, last read.
+    shared_results: list[dict] = []
+    downloads: list[str] = []
+    uploads: list[str] = []
+    last_read: dict = {}
 
 
 class WorkspaceSearchResponse(BaseModel):
@@ -712,6 +718,112 @@ class WorkspaceSearchResponse(BaseModel):
     result_count: int
     current_url: str
     current_title: str
+
+
+# --- Master Plan 2 v3, Phase 6 (per-agent live browser workspaces) ---
+# Versioned workspace surface over the reused Plan 1 manager. Reads
+# need any owner; mutations need _mutating_owner (423 under Master
+# Lock) and the target agent's "browse" permission via
+# _workspace_browse_allowed (agent contexts may only drive their OWN
+# workspace). Unknown agent → 404, bad input → 400, browser failure
+# → 502. The old /api/workspaces/* routes are untouched.
+
+
+class WorkspaceReadResponse(BaseModel):
+    agent: str
+    url: str
+    title: str
+    text: str
+    status: str
+
+
+class WorkspaceFillFieldRequest(BaseModel):
+    selector: str = Field(default="")
+    value: str = Field(default="")
+
+
+class WorkspaceFillRequest(BaseModel):
+    # Validated manually (not with min_length) so bad input is a 400,
+    # not a 422. ``confirm`` must be literally true before any submit
+    # happens — a form submit is a sensitive action (v3 §6).
+    fields: list[WorkspaceFillFieldRequest] = Field(default_factory=list)
+    submit_selector: str | None = Field(default=None)
+    confirm: bool = False
+
+
+class WorkspaceFillResponse(BaseModel):
+    agent: str
+    url: str
+    title: str
+    filled: int
+    submitted: bool
+    status: str
+
+
+class WorkspaceDownloadRequest(BaseModel):
+    url: str = Field(default="")
+    filename: str | None = Field(default=None, max_length=255)
+
+
+class WorkspaceDownloadResponse(BaseModel):
+    agent: str
+    url: str
+    name: str
+    filename: str
+    size_bytes: int
+
+
+class WorkspaceUploadResponse(BaseModel):
+    agent: str
+    filename: str
+    size_bytes: int
+
+
+class WorkspaceAttachRequest(BaseModel):
+    selector: str = Field(default="")
+    filename: str = Field(default="")
+
+
+class WorkspaceAttachResponse(BaseModel):
+    agent: str
+    selector: str
+    filename: str
+    size_bytes: int
+
+
+class WorkspaceWorkflowStepRequest(BaseModel):
+    action: str = Field(default="")
+    url: str | None = Field(default=None)
+    query: str | None = Field(default=None)
+    engine: str | None = Field(default=None, max_length=16)
+    fields: list[WorkspaceFillFieldRequest] = Field(default_factory=list)
+    submit_selector: str | None = Field(default=None)
+    confirm: bool = False
+
+
+class WorkspaceWorkflowRequest(BaseModel):
+    steps: list[WorkspaceWorkflowStepRequest] = Field(default_factory=list)
+
+
+class WorkspaceWorkflowResponse(BaseModel):
+    agent: str
+    status: str
+    steps: list[dict] = []
+    completed: int
+    failed_step: int | None = None
+    error: str | None = None
+
+
+class WorkspaceShareRequest(BaseModel):
+    to_agent: str = Field(default="")
+    note: str | None = Field(default=None, max_length=500)
+
+
+class WorkspaceShareResponse(BaseModel):
+    agent: str
+    from_agent: str
+    note: str
+    shared_results_count: int
 
 
 class TaskProgressResponse(BaseModel):
@@ -2638,6 +2750,489 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         write_audit_log(
             db,
             "workspace.close_all",
+            user_id=user.id,
+            detail=(
+                "All workspaces closed"
+                + (f" ({len(open_before)} were open)." if open_before else " (none were open).")
+            ),
+            ip_address=_client_ip(request),
+        )
+        return {"closed": open_before, "count": len(open_before)}
+
+    # --- Master Plan 2 v3, Phase 6: versioned workspace surface ------
+    # Mirrors the old /api/workspaces/* patterns exactly (same owner
+    # reads, same _mutating_owner mutations, same _workspace_browse_
+    # allowed cross-agent 403, same _reject_agent_context where the
+    # old routes use it, same _workspace_response /
+    # _workspace_error_to_http mapping, same audit style). The old
+    # routes above are UNTOUCHED. Unknown agent → 404, bad input →
+    # 400, no token → 401, non-owner → 403, browser failure → 502.
+
+    @app.get("/api/v1/workspaces", response_model=list[WorkspaceResponse])
+    def list_v1_workspaces_route(user: User = Depends(_current_owner)):
+        return [
+            _workspace_response(state)
+            for state in workspace_manager.list_workspaces()
+        ]
+
+    @app.get(
+        "/api/v1/agents/{agent}/workspace",
+        response_model=WorkspaceResponse,
+    )
+    def get_v1_workspace_route(
+        agent: str,
+        user: User = Depends(_current_owner),
+    ):
+        _agent_or_404(agent)
+        return _workspace_response(workspace_manager.status(agent))
+
+    @app.post(
+        "/api/v1/agents/{agent}/workspace/navigate",
+        response_model=WorkspaceResponse,
+    )
+    def navigate_v1_workspace_route(
+        agent: str,
+        req: WorkspaceNavigateRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(agent)
+        _workspace_browse_allowed(request, db, user, agent)
+        try:
+            state = workspace_manager.navigate(agent, req.url)
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "workspace.v1.navigate",
+            user_id=user.id,
+            detail=f"Workspace {agent}: navigated to {req.url}.",
+            ip_address=_client_ip(request),
+        )
+        return _workspace_response(state)
+
+    @app.post(
+        "/api/v1/agents/{agent}/workspace/search",
+        response_model=WorkspaceSearchResponse,
+    )
+    def search_v1_workspace_route(
+        agent: str,
+        req: WorkspaceSearchRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(agent)
+        _workspace_browse_allowed(request, db, user, agent)
+        if req.engine is not None and req.engine.strip().lower() not in (
+            "duckduckgo",
+            "bing",
+            "wikipedia",
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="engine must be 'duckduckgo', 'bing' or 'wikipedia'.",
+            )
+        # Exactly like the old search route: the search runs through
+        # the agent's OWN real workspace and the real result
+        # titles/URLs are stored on the agent task row.
+        service = _agents_service(
+            user, db, settings, workspace_manager=workspace_manager
+        )
+        try:
+            row = service.run_web_search(
+                agent,
+                req.query,
+                persona="unica",
+                engine=(
+                    req.engine.strip().lower() if req.engine else None
+                ),
+            )
+        except AgentPermissionDenied as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)
+            ) from exc
+        except AgentLocked as exc:
+            raise HTTPException(
+                status_code=status.HTTP_423_LOCKED, detail=str(exc)
+            ) from exc
+        except AgentNotRunnable as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+            ) from exc
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        except AgentValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        write_audit_log(
+            db,
+            "workspace.v1.search",
+            user_id=user.id,
+            detail=f"Workspace {agent}: searched for {req.query.strip()!r}.",
+            ip_address=_client_ip(request),
+        )
+        state = workspace_manager.status(agent)
+        return WorkspaceSearchResponse(
+            agent=agent.upper(),
+            query=req.query.strip(),
+            engine=state["results_engine"],
+            status=state["status"],
+            task_status=row.status,
+            task_id=row.id,
+            results=[
+                WorkspaceSearchResult(**entry) for entry in state["results"]
+            ],
+            result_count=state["result_count"],
+            current_url=state["current_url"],
+            current_title=state["current_title"],
+        )
+
+    @app.post(
+        "/api/v1/agents/{agent}/workspace/read",
+        response_model=WorkspaceReadResponse,
+    )
+    def read_v1_workspace_route(
+        agent: str,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(agent)
+        _workspace_browse_allowed(request, db, user, agent)
+        try:
+            outcome = workspace_manager.read_page(agent)
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "workspace.v1.read",
+            user_id=user.id,
+            detail=f"Workspace {agent}: read page {outcome['url']}.",
+            ip_address=_client_ip(request),
+        )
+        return WorkspaceReadResponse(**outcome)
+
+    @app.post(
+        "/api/v1/agents/{agent}/workspace/fill",
+        response_model=WorkspaceFillResponse,
+    )
+    def fill_v1_workspace_route(
+        agent: str,
+        req: WorkspaceFillRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(agent)
+        _workspace_browse_allowed(request, db, user, agent)
+        if not req.fields:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="fields must be a non-empty list of {selector, value}.",
+            )
+        # A form submit is a sensitive action (v3 §6): it needs the
+        # owner's explicit confirmation, passed here as confirm=true.
+        if req.submit_selector and req.confirm is not True:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Submitting a form requires explicit confirmation: pass confirm=true.",
+            )
+        try:
+            outcome = workspace_manager.fill_form(
+                agent,
+                [
+                    {"selector": field.selector, "value": field.value}
+                    for field in req.fields
+                ],
+                submit_selector=req.submit_selector,
+                confirm=req.confirm,
+            )
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "workspace.v1.fill",
+            user_id=user.id,
+            detail=(
+                f"Workspace {agent}: filled {outcome['filled']} field(s)"
+                + (" and submitted the form." if outcome["submitted"] else ".")
+            ),
+            ip_address=_client_ip(request),
+        )
+        return WorkspaceFillResponse(**outcome)
+
+    @app.post(
+        "/api/v1/agents/{agent}/workspace/download",
+        response_model=WorkspaceDownloadResponse,
+    )
+    def download_v1_workspace_route(
+        agent: str,
+        req: WorkspaceDownloadRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(agent)
+        _workspace_browse_allowed(request, db, user, agent)
+        try:
+            outcome = workspace_manager.download_file(
+                agent, req.url, filename=req.filename
+            )
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "workspace.v1.download",
+            user_id=user.id,
+            detail=(
+                f"Workspace {agent}: downloaded {outcome['name']} "
+                f"({outcome['size_bytes']} bytes) from {req.url}."
+            ),
+            ip_address=_client_ip(request),
+        )
+        return WorkspaceDownloadResponse(
+            agent=agent.upper(),
+            url=req.url,
+            name=outcome["name"],
+            filename=outcome["filename"],
+            size_bytes=outcome["size_bytes"],
+        )
+
+    @app.post(
+        "/api/v1/agents/{agent}/workspace/upload",
+        response_model=WorkspaceUploadResponse,
+    )
+    async def upload_v1_workspace_route(
+        agent: str,
+        request: Request,
+        file: UploadFile = File(...),
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(agent)
+        _workspace_browse_allowed(request, db, user, agent)
+        # Sanitised filename only — no path traversal, no absolute
+        # paths; a bad name is a 400, never a write outside the
+        # agent's own uploads directory.
+        try:
+            name = _safe_filename(file.filename)
+        except WorkspaceValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        # 10 MB cap, enforced while reading (chunked, so an oversize
+        # upload is refused before its bytes are all in memory).
+        data = bytearray()
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > 10 * 1024 * 1024:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Upload is too large: maximum 10 MB.",
+                )
+        uploads_dir = workspace_manager.base_dir / agent.upper() / "uploads"
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        (uploads_dir / name).write_bytes(bytes(data))
+        try:
+            recorded = workspace_manager.register_upload(agent, name)
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "workspace.v1.upload",
+            user_id=user.id,
+            detail=(
+                f"Workspace {agent}: uploaded {name} "
+                f"({recorded['size_bytes']} bytes)."
+            ),
+            ip_address=_client_ip(request),
+        )
+        return WorkspaceUploadResponse(
+            agent=agent.upper(),
+            filename=name,
+            size_bytes=recorded["size_bytes"],
+        )
+
+    @app.post(
+        "/api/v1/agents/{agent}/workspace/attach",
+        response_model=WorkspaceAttachResponse,
+    )
+    def attach_v1_workspace_route(
+        agent: str,
+        req: WorkspaceAttachRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(agent)
+        _workspace_browse_allowed(request, db, user, agent)
+        try:
+            outcome = workspace_manager.attach_file(
+                agent, req.selector, req.filename
+            )
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "workspace.v1.attach",
+            user_id=user.id,
+            detail=(
+                f"Workspace {agent}: attached {req.filename} to "
+                f"{req.selector}."
+            ),
+            ip_address=_client_ip(request),
+        )
+        return WorkspaceAttachResponse(**outcome)
+
+    @app.post(
+        "/api/v1/agents/{agent}/workspace/workflow",
+        response_model=WorkspaceWorkflowResponse,
+    )
+    def workflow_v1_workspace_route(
+        agent: str,
+        req: WorkspaceWorkflowRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(agent)
+        _workspace_browse_allowed(request, db, user, agent)
+        steps = [
+            {
+                "action": step.action,
+                "url": step.url,
+                "query": step.query,
+                "engine": step.engine,
+                "fields": [
+                    {"selector": field.selector, "value": field.value}
+                    for field in step.fields
+                ],
+                "submit_selector": step.submit_selector,
+                "confirm": step.confirm,
+            }
+            for step in req.steps
+        ]
+        try:
+            outcome = workspace_manager.run_workflow(agent, steps)
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "workspace.v1.workflow",
+            user_id=user.id,
+            detail=(
+                f"Workspace {agent}: workflow {outcome['status']} "
+                f"({outcome['completed']}/{len(steps)} steps)."
+            ),
+            ip_address=_client_ip(request),
+        )
+        return WorkspaceWorkflowResponse(**outcome)
+
+    @app.post(
+        "/api/v1/agents/{agent}/workspace/share",
+        response_model=WorkspaceShareResponse,
+    )
+    def share_v1_workspace_route(
+        agent: str,
+        req: WorkspaceShareRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(agent)
+        _agent_or_404(req.to_agent)
+        _workspace_browse_allowed(request, db, user, agent)
+        try:
+            outcome = workspace_manager.share_results(
+                agent, req.to_agent, note=req.note
+            )
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "workspace.v1.share",
+            user_id=user.id,
+            detail=(
+                f"Workspace {agent} shared results with "
+                f"{req.to_agent.upper()}."
+            ),
+            ip_address=_client_ip(request),
+        )
+        return WorkspaceShareResponse(
+            agent=outcome["agent"],
+            from_agent=outcome["from_agent"],
+            note=outcome["note"],
+            shared_results_count=outcome["shared_results_count"],
+        )
+
+    @app.get("/api/v1/agents/{agent}/workspace/screenshot")
+    def screenshot_v1_workspace_route(
+        agent: str,
+        user: User = Depends(_current_owner),
+    ):
+        _agent_or_404(agent)
+        try:
+            png = workspace_manager.screenshot(agent)
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        return Response(content=png, media_type="image/png")
+
+    @app.post(
+        "/api/v1/agents/{agent}/workspace/close",
+        response_model=WorkspaceResponse,
+    )
+    def close_v1_workspace_route(
+        agent: str,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(agent)
+        _agent_permission(request, db, user, "browse", f"close {agent}'s workspace")
+        try:
+            state = workspace_manager.close(agent)
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "workspace.v1.close",
+            user_id=user.id,
+            detail=f"Workspace {agent} closed.",
+            ip_address=_client_ip(request),
+        )
+        return _workspace_response(state)
+
+    @app.post("/api/v1/workspaces/close-all")
+    def close_all_v1_workspaces_route(
+        req: ConfirmActionRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        # Like the old close-all route: closing ALL workspaces at once
+        # is destructive and needs an explicit confirmation; agents
+        # may never do it.
+        _reject_agent_context(request, db, user, "close all workspaces")
+        if req.confirm is not True:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Closing all workspaces requires explicit confirmation: pass confirm=true.",
+            )
+        open_before = [
+            state["agent"]
+            for state in workspace_manager.list_workspaces()
+            if state.get("status") != "closed"
+        ]
+        workspace_manager.close_all()
+        write_audit_log(
+            db,
+            "workspace.v1.close_all",
             user_id=user.id,
             detail=(
                 "All workspaces closed"
