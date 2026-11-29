@@ -234,6 +234,64 @@ def test_edge_rate_volume_pitch_mapping():
     assert pitch_to_edge(1.1) == "+10Hz"
 
 
+def test_edge_handshake_stall_fails_fast(monkeypatch):
+    """Phase 14 fix: a stalled Edge handshake must fail in seconds,
+    not burn the whole 120 s session timeout.
+
+    A local blackhole server accepts the TCP connection and then never
+    answers — the shape of the 2026-11-29 stall (synthesize took 88 s
+    before Piper spoke). With the socket-phase timeouts patched small
+    for the test, the client must raise TTSError within 10 s, so the
+    fallback chain can speak instead of the user waiting a minute.
+    """
+    import socket
+    import threading
+    import time
+
+    import voice.edge_tts_client as edge_mod
+    from voice.edge_tts_client import EdgeTTSClient
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    stop = threading.Event()
+
+    def _blackhole():
+        try:
+            conn, _ = server.accept()
+            while not stop.is_set():
+                time.sleep(0.1)
+            conn.close()
+        except OSError:
+            pass
+        finally:
+            server.close()
+
+    thread = threading.Thread(target=_blackhole, daemon=True)
+    thread.start()
+    monkeypatch.setattr(edge_mod, "WSS_URL", f"ws://127.0.0.1:{port}/")
+    monkeypatch.setattr(edge_mod, "resolve_proxy", lambda: None)
+    monkeypatch.setattr(edge_mod, "_EDGE_CONNECT_TIMEOUT_S", 2)
+    monkeypatch.setattr(edge_mod, "_EDGE_SOCK_READ_TIMEOUT_S", 2)
+
+    async def _drain():
+        client = EdgeTTSClient()
+        async for _chunk in client.stream_audio("hello", "ur-PK-UzmaNeural"):
+            pass
+
+    start = time.monotonic()
+    try:
+        with pytest.raises(TTSError):
+            asyncio.run(_drain())
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+    elapsed = time.monotonic() - start
+    assert elapsed < 10, f"stalled handshake took {elapsed:.1f}s — fallback delayed"
+
+
 # ----------------------------------------------------------------------
 # TTS fallback chain (stubs — no network)
 # ----------------------------------------------------------------------

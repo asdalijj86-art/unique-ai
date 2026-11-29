@@ -63,7 +63,7 @@ def wait_for_health(timeout: int = 30) -> bool:
 
 
 def call(method: str, path: str, token: str | None = None, body: dict | None = None,
-         headers: dict | None = None, raw: bool = False):
+         headers: dict | None = None, raw: bool = False, timeout: int = 30):
     hdrs = {"Content-Type": "application/json"}
     if token:
         hdrs["Authorization"] = f"Bearer {token}"
@@ -76,7 +76,7 @@ def call(method: str, path: str, token: str | None = None, body: dict | None = N
         headers=hdrs,
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = resp.read()
             if raw:
                 return resp.status, data
@@ -256,7 +256,11 @@ def main() -> int:
         check("P11 voice settings persist (unica 1.25/0.80)",
               status == 200 and vset.get("rate") == 1.25 and vset.get("volume") == 0.8,
               f"got {status}: {str(vset)[:200]}")
-        status, audio = call("POST", "/api/voice/synthesize", token=token, raw=True,
+        # Synthesize can take a while when the Edge handshake hangs
+        # before failing over to Piper (this VM: Edge wss is 403, and
+        # the handshake sometimes stalls first) — allow 120 s; the
+        # check still requires a 200 with real audio bytes.
+        status, audio = call("POST", "/api/voice/synthesize", token=token, raw=True, timeout=120,
                              body={"text": "What is the capital of France?", "persona": "unica"})
         check("P11 synthesize returns real audio bytes",
               status == 200 and len(audio) > 1000, f"got {status}, {len(audio)} bytes")

@@ -178,6 +178,14 @@ connection** — and that is the appropriate choice here:
   specific to the Edge TTS endpoint from this egress IP. On a normal
   network Edge TTS is expected to work — it is still the primary,
   and the voices list proves the service is reachable.
+  **Phase 14 note:** after a service restart the same handshake
+  stopped failing fast and instead *stalled* — synthesize took
+  **88 s** before the fallback spoke. Fixed in
+  `voice/edge_tts_client.py` with socket-phase timeouts
+  (`connect`/`sock_connect` 10 s, `sock_read` 20 s, `total` still
+  120 s); measured after the fix: **2.7 s** to Piper audio. The
+  behaviour can change again if the egress changes — if synthesis
+  ever takes ~90 s, the Edge handshake is stalling, not the app.
 - **Gemini TTS live calls — UNTESTED.** No `GEMINI_API_KEY` exists
   in this VM (never invent one). The client is real code; only its
   unconfigured behaviour ("fallback unavailable: no API key") is

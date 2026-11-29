@@ -51,6 +51,25 @@ except Exception:  # pragma: no cover - edge-tts is a pinned dependency
     _EDGE_TTS_HELPERS = False
 
 
+# Socket-phase timeouts for the Edge WebSocket (Phase 14 fix).
+#
+# The session used to carry ``total=120`` only. That bounds the whole
+# attempt, but a stalled handshake still burns most of it: measured
+# 2026-11-29 (after a service restart changed the egress behaviour),
+# ``POST /api/voice/synthesize`` took 88 s before the Edge handshake
+# finally failed and Piper spoke — the user waits a minute and a half
+# for every reply. Before the restart the same handshake failed fast
+# (HTTP 403). So the handshake phases get their own tight bounds:
+# ``connect``/``sock_connect`` 10 s (TCP + TLS + proxy CONNECT) and
+# ``sock_read`` 20 s (no data at all — a healthy Edge stream sends
+# audio chunks steadily, so a 20 s silence means the service is
+# stuck). ``total`` stays 120 s for a long utterance once audio is
+# flowing. On failure the TTS service falls through to Piper, which
+# is why a fast failure here is a feature, not a loss.
+_EDGE_CONNECT_TIMEOUT_S = 10
+_EDGE_SOCK_READ_TIMEOUT_S = 20
+
+
 def rate_to_edge(rate: float) -> str:
     """Speaking-rate multiplier (0.5–2.0) → Edge TTS ``rate`` string.
 
@@ -125,7 +144,12 @@ class EdgeTTSClient:
         )
         audio_received = False
         try:
-            timeout = aiohttp.ClientTimeout(total=120)
+            timeout = aiohttp.ClientTimeout(
+                total=120,
+                connect=_EDGE_CONNECT_TIMEOUT_S,
+                sock_connect=_EDGE_CONNECT_TIMEOUT_S,
+                sock_read=_EDGE_SOCK_READ_TIMEOUT_S,
+            )
             async with aiohttp.ClientSession(timeout=timeout) as session, session.ws_connect(
                 url,
                 compress=15,

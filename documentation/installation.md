@@ -209,9 +209,10 @@ take a backup (Security → Backup & restore) — see
 .venv/bin/python -m pytest tests/ -q
 ```
 
-Expect **332 passed** (329 from Phases 2–13 + 3 new in Phase 14:
-the full user-journey test, the old-Node-app-is-gone test, and the
-Chromium-executable override test). The run takes ~7–9 minutes —
+Expect **333 passed** (329 from Phases 2–13 + 4 new in Phase 14:
+the full user-journey test, the old-Node-app-is-gone test, the
+Chromium-executable override test, and the Edge-handshake-timeout
+test). The run takes ~9–13 minutes —
 most of it is the live voice round-trips (Piper + Whisper) and the
 live browser tests. If `/tmp` is a small tmpfs (512 MB in this VM),
 set `TMPDIR` to a disk-backed directory first
@@ -305,9 +306,28 @@ Do not install on the laptop until that space is freed.
 ## 11. Clean-install test (proof these instructions work)
 
 2026-11-29, this VM — followed this file end to end on a fresh
-copy (not the working checkout):
+clone of commit `2f018fe0` (branch `master-plan-1`) in
+`~/tmp-phase14-clean` (home disk, not `/tmp` — `/tmp` is a 512 MB
+tmpfs and a venv does not fit in it). Every step's outcome:
 
-> *(filled in after the test run — see the Phase 14 report)*
+| Step | Outcome |
+|---|---|
+| `git clone` + `git checkout master-plan-1` | OK — HEAD `2f018fe0`; `server/` absent (removed in Phase 14) |
+| `cp .env.example .env` + secret key | OK — key generated with the **venv** Python (system Python has no `cryptography`, exactly as §3 warns) and pasted into `.env` |
+| `python3 -m venv .venv` + `pip install -r backend/requirements.txt` | OK — exit 0 |
+| `python -m database.init_db` | OK — "Database initialised: sqlite:///./database/unique_ai.db" (155,648-byte DB) |
+| `uvicorn … --port 8131`, `GET /health` | OK — `{"status":"ok","database":"ok"}` |
+| Register owner | OK — 201 |
+| Login + `GET /api/auth/me` | OK — 64-char token, `is_owner: true` |
+| Chat "What is the capital of France?" | OK — mock-labelled Paris answer |
+| `GET /api/security/backup` | OK — `unique-ai-full-backup`, `encrypted: true`, has an id |
+| Dashboard `GET /` + `GET /app.js` | OK — both 200 |
+| Stock `python -m playwright install chromium` | **Failed as documented** — timed out after 120 s (RC 124, hung downloading ffmpeg from `playwright-akamai.azureedge.net`); this is the known VM quirk in §5 / `documentation/workspaces.md`. It was **not** re-run (it deletes manual extracts). The clean venv then used the existing manually installed Chromium in `~/.cache/ms-playwright`: NOVA navigate to `example.com` → `ready`, title "Example Domain" |
+| Fast tests in the clean checkout (`test_phase14_journey.py` + Chromium-override test) | OK — 3 passed |
+| Server stopped, port closed; scratch copy removed | OK |
+
+Nothing in this section was written from memory — each line is the
+observed result of running the step.
 
 ## 12. Troubleshooting
 

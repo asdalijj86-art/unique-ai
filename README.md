@@ -228,7 +228,7 @@ UNIQUE-AI/
   `documentation/README.md` (index). The root README phase
   checklist now reflects the true final state (Phases 6–9 were
   unchecked — fixed).
-- **Tests**: 3 new tests; full suite **332 passed**.
+- **Tests**: 4 new tests; full suite **333 passed** (run twice on the final tree).
 
 ## Quick start (development)
 

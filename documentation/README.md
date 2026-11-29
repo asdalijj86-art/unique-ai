@@ -36,7 +36,7 @@ Start here. The plan itself is the authority:
 ## Verification
 
 - `tests/` — pytest unit + API + integration tests (run
-  `.venv/bin/python -m pytest tests/ -q`; expect 332 passed).
+  `.venv/bin/python -m pytest tests/ -q`; expect 333 passed).
 - `scripts/verify_final.py` — the final end-to-end verification:
   live server + headless-Chromium dashboard render, one headline
   behaviour per phase, 55/55 checks. Run it twice.
