@@ -65,7 +65,10 @@ Measured on real Piper-synthesised audio in this VM (2026-11-29,
   overlaps across runs are 3–9 of 9, so the live STT round-trip
   test retries the synthesis + transcription up to 3 times and
   passes as soon as any attempt reaches the bar — the bar itself
-  is not lowered. This is a
+  is not lowered. The live WebSocket voice-turn test retries the
+  whole turn (fresh synthesis + fresh socket) up to 3 times on the
+  same basis, passing as soon as any attempt meets all its
+  criteria. This is a
   property of the local models, not a pipeline fault; a larger
   Whisper model (`small`) or the real Edge TTS voice would transcribe
   more accurately.
