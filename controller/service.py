@@ -237,6 +237,20 @@ def verify_task(parent: DistributedTask, subtasks: list[AgentTask]) -> dict:
         }
     )
     done = sum(1 for row in subtasks if row.status == "done")
+    failed = [row.id for row in subtasks if row.status == "failed"]
+    checks.append(
+        {
+            "name": "no_failed_subtasks",
+            "passed": not failed,
+            "detail": (
+                "Every subtask finished."
+                if not failed
+                else f"Failed subtasks: {failed} — their failures are "
+                "named in the combined answer, not hidden, and the "
+                "delivered result is therefore incomplete."
+            ),
+        }
+    )
     expected = (
         "done" if done == len(subtasks)
         else "partially_failed" if done > 0
