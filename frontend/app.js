@@ -2117,6 +2117,11 @@
   }
 
   /* ---------- agent workspace drawer ---------- */
+  /* Phase 6 (v3 §6): this drawer calls only the versioned surface
+     /api/v1/agents/{agent}/workspace/* and /api/v1/workspaces/*.
+     The old unversioned /api/workspaces/ routes (Plan 1 Phase 8)
+     still exist server-side, untouched — the drawer no longer calls
+     them. */
   function openWorkspace(agent) {
     openDrawer(agent + " — live workspace", function (body) {
       var status = document.createElement("p");
