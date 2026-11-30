@@ -133,6 +133,119 @@ the server cannot observe it.
   Text messages: `{"type": "start", "persona": ...}`,
   `{"type": "interrupt"}`, `{"type": "stop"}`.
 
+## Master Plan 2 — Phase 7: voice, wake word, alarm, offline (v3 §7/§8/§9/§18)
+
+Phase 7 connects the v3 voice work INTO the Phase 11 chain above — it
+does not rebuild it. The Edge → Gemini → Piper chain, the per-persona
+settings, the VAD and the conversation loop are reused unchanged; what
+Phase 7 adds is the versioned surface, the wake word, alarms, voice
+commands, barge-in hardening and the offline matrix.
+
+### Versioned surface (`/api/v1`)
+
+- `GET /api/v1/voice/status` — the same status as
+  `GET /api/voice/status`, plus `wake_word` (phrase, enabled, persona)
+  and `offline` (the §18 matrix below). Both personas carry their
+  LOCKED voices: UNIQUE `ur-PK-AsadNeural` / Gemini `Salman`, UNICA
+  `ur-PK-UzmaNeural` / Gemini `Sulafat` — the voice IDs are the
+  configuration, and the chain speaks with them; no voice is ever
+  swapped silently.
+- `POST /api/v1/voice/settings` — same implementation as the
+  unversioned route (one shared helper, so the surfaces cannot
+  disagree): per-persona rate/volume/pitch.
+- `POST /api/v1/voice/synthesize` — same implementation as the
+  unversioned route; `X-Voice-Provider` + `X-Voice-Persona` headers.
+- `GET /api/v1/voice/offline` — the offline matrix (below).
+- `GET/POST /api/v1/voice/wake-word` — wake-word config (below).
+- `GET/POST/DELETE /api/v1/alarms`, `GET /api/v1/alarms/due`,
+  `POST /api/v1/alarms/check`, `POST /api/v1/alarms/{id}/dismiss` —
+  alarms (below).
+- Auth matrix, as on every v1 surface: no token 401, non-owner 403,
+  bad input 400, unknown alarm 404, Master Lock 423 on mutations
+  (reads still work). Alarm *firing* (`POST .../check`) is the system
+  keeping a promise made before the lock, not a new user change, so it
+  is owner-only but not lock-gated — a lock must never silence an
+  alarm. The WebSocket accepts `{"type": "wake_word", "enabled": …}`
+  to arm/disarm mid-call (session-only; the stored preference changes
+  through the endpoint).
+
+### Wake word — "Hey Unique" (v3 §8)
+
+Fixed by the user's ruling (amendments §E decision 3): **one phrase,
+both assistants**. Detection runs locally on the transcribed text
+(Whisper, on-device) — `voice/wakeword.py`: the contiguous token
+sequence `hey unique` (or Urdu-script `ہے یونیک`, how Whisper renders
+the spoken phrase). Background conversation without the exact phrase
+never wakes it ("unique idea", "hey you", either word alone — no
+match). No audio is stored: the utterance PCM is discarded after
+transcription, and listening happens only inside an open `/ws/voice`
+session the user started — with the mic off there is no listening at
+all. When woken, the rest of the utterance is the command ("Hey
+Unique, set an alarm…" is answered in the same turn); a bare "Hey
+Unique" prompts instead of answering an empty turn. The answering
+assistant is the wake-word persona setting, or the active persona when
+unset. Honest limit: this is transcript-level detection, not an
+on-device keyword-spotting model — detection is bounded by STT
+accuracy on the phrase, and live-mic accuracy (quiet/noise, T-11
+thresholds) can only be measured on the user's laptop.
+
+### Alarms (v3 §9)
+
+Voice command "الارم لگا دو" + time + purpose (`voice/alarm.py`,
+`voice/commands.py`) or the Alarms drawer (manual ISO time + purpose).
+Times are interpreted in **Asia/Muscat** and stored as UTC; the next
+occurrence is used (a time already past today fires tomorrow). A
+request missing its time, its period ("سات بجے" with no صبح/شام — the
+app asks "صبح یا شام؟" instead of guessing) or its purpose is answered
+with the clarification question and NOTHING is saved. The alarm clock
+sits at the top of the app (the alarm bar); the PWA polls
+`POST /api/v1/alarms/check` while the app is open, and a fired alarm
+is spoken by the chosen assistant (local Piper leg when the network is
+off) + shown as a notification. Firing is idempotent — a fired alarm
+is never returned again. **Honest limit: an alarm fires ONLY while the
+laptop is on and the app is open** — there is no background service
+that can wake a closed laptop.
+
+### Voice commands (T-30)
+
+Scripted commands are checked before the brain (`voice/commands.py`,
+`VoiceSession`'s `command_handler` hook): open a studio/panel, set an
+alarm, search (NOVA), switch assistant ("یونیکا کو بلاؤ" / "switch to
+UNIQUE" — the Phase 4 name-invocation rule, now for voice turns too),
+stop. A command executes its action and is spoken as a confirmation;
+the brain is never called for it, so a command can never produce a
+second, chatted reply. A name merely mentioned mid-sentence ("Tell
+UNICA I said hello") is not a command. Studios and Study Studio are
+Phase 8 screens — the router still returns the action, and the PWA
+shows the honest "comes in Phase 8" note instead of faking a screen.
+
+### Barge-in hardening (T-13)
+
+Barge-in already cancelled in-flight TTS on speech onset. Phase 7
+hardens it against laptop echo: the reply is cut only after **3
+consecutive speech frames (60 ms)** of sustained speech — a single
+blip (the reply's own audio leaking back through the mic, a click, a
+cough) never interrupts. The measured latency (speech onset → TTS
+stopped) is reported on the `interrupted` event and must be under 1 s.
+The interrupting utterance is then processed as a fresh turn, with no
+double reply. Half-spoken guard: a short transcript (≤6 chars) with
+STT confidence below 0.35 is a fragment, not a turn — the session asks
+the user to repeat instead of answering it as if complete. Limit,
+stated plainly: a fluent-sounding half sentence cannot be
+distinguished from a complete one; the guard catches fragments and
+low-confidence snippets.
+
+### Offline (v3 §18)
+
+`GET /api/v1/voice/offline` (`voice/offline.py`) reports, from live
+provider state: **offline** — Piper TTS (models cached on disk),
+Whisper STT, alarms, Master Lock; **online-only** — Edge TTS, Gemini
+TTS, web search, cloud sync, integrations. A leg that is down is shown
+as down (Piper with no models on disk reports unavailable with the
+reason). No feature is ever shown as working offline unless it is
+listed as available. Offline TTS/STT need their models downloaded once
+first (~65 MB per Piper voice, ~145 MB Whisper `base`).
+
 ## Speed / volume / pitch
 
 - Edge TTS: rate/volume/pitch are sent as SSML prosody
@@ -194,8 +307,19 @@ connection** — and that is the appropriate choice here:
   No mic/speakers here. The socket flow is proven with pre-recorded
   Piper audio fed frame-by-frame (`scripts/verify_voice.py`); live
   mic + playback needs the user's laptop.
-- **Live wake-word — Blocked** (pre-existing tracking row, needs his
-  laptop; untouched by this phase).
+- **Live wake-word accuracy — UNTESTED in this VM (Phase 7).** The
+  detection path is built and tested on transcripts (T-11 logic:
+  exact-phrase matching, no false triggers on background sentences,
+  mic-off respected) — but the T-11 thresholds (≥90% quiet, ≥75%
+  noise, ≤1 false trigger in 10 minutes of background conversation)
+  need a real microphone and a real room, i.e. the user's laptop.
+  No live accuracy is claimed here.
+- **Live alarm firing on a real laptop — UNTESTED here.** The
+  set/fire/dismiss cycle is tested end-to-end against the API with a
+  backdated alarm, and the PWA polling loop is real code — but an
+  alarm actually ringing on his laptop, with the app open, still
+  needs his laptop (and the honest limit stands: it fires only while
+  the laptop is on and the app is open).
 
 ## Honest limits
 
@@ -218,7 +342,23 @@ connection** — and that is the appropriate choice here:
 - `voice/stt.py` — faster-whisper + the Urdu/Hindi two-pass rule.
 - `voice/vad.py` — energy VAD + utterance collection.
 - `voice/settings.py` — per-persona speed/volume/pitch.
-- `voice/session.py` — conversation loop + barge-in.
-- `voice/service.py` — facade used by `backend/main.py`.
+- `voice/session.py` — conversation loop + barge-in (+ Phase 7:
+  wake-word mode, voice-command hook, barge-in hardening,
+  half-spoken guard).
+- `voice/service.py` — facade used by `backend/main.py` (+ Phase 7:
+  wake-word config, offline matrix in the status).
+- `voice/wakeword.py` — Phase 7 (v3 §8): "Hey Unique" detection +
+  config (preferences `voice.wake_word.*`).
+- `voice/alarm.py` — Phase 7 (v3 §9): Urdu/English alarm parsing,
+  `AlarmService` (CRUD + due + idempotent fire), `Alarm` model in
+  `database/models.py` (arrives via idempotent `create_all` in
+  `database/migrations.py` — schema version stays 2, see the module
+  docstring).
+- `voice/commands.py` — Phase 7 (T-30): scripted voice commands
+  (open studio/panel, set alarm, search, switch persona, stop).
+- `voice/offline.py` — Phase 7 (v3 §18): offline vs online-only
+  capability matrix from live provider state.
 - `tests/test_voice.py` — 35 tests (32 fast/stubbed, 3 live).
+- `tests/test_phase7_voice_wake_alarm.py` — Phase 7 tests
+  (T-11/T-12/T-13/T-21/T-30/T-31/T-32 + auth matrix + Master Lock).
 - `scripts/verify_voice.py` — live end-to-end verification.

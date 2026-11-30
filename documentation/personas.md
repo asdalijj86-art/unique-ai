@@ -81,8 +81,11 @@ A message whose first word is a persona name is read as addressed
 to that persona even when the rest is an ordinary sentence — that is
 the documented cost of a first-word rule; it never changes the
 stored default, and both personas are equally capable, so no work
-is ever lost to it. Voice turns (`/ws/voice`) do not do
-name-invocation yet — that belongs to the Phase 7 voice work.
+is ever lost to it. Voice turns (`/ws/voice`) route switch requests
+by name since Phase 7 ("یونیکا کو بلاؤ" / "switch to UNIQUE" / the
+bare name — see `voice/commands.py`); a leading address in a voice
+turn ("UNICA, what time is it?") is still answered by the active
+persona — that half of the rule is text-chat only.
 
 ## Dashboard switcher (Phase 3 dashboard, Phase 4 wiring)
 
@@ -247,15 +250,20 @@ providers (plan §2).
   `Salman` / `Sulafat`). Edge TTS returns 403 in this VM, so no
   audio sample per assistant is claimed here — T-3's "one audio
   sample per assistant" evidence needs a live run (Phase 7/11).
-- **Voice chain is Phase 7.** Wake word, STT, the Edge→Gemini→Piper
-  chain and live voice switching are not built in this phase; the
-  dashboard says so plainly.
+- **Voice chain was Phase 7 (built since).** At Phase 4 time, wake
+  word, STT, the Edge→Gemini→Piper chain, voice commands, alarms and
+  live voice switching were not built; Phase 7 built them (see
+  `documentation/voice.md`). Live mic accuracy and live alarm ringing
+  on a real laptop still need his laptop.
 - **No two-device run.** The `active_persona` preference syncs via
   the Phase 2 sync layer (tested as a push), but the full
   two-device flow (two real devices, offline edits on both) is not
   run here — T-2/T-8's cross-device evidence needs two devices.
-- **Name-invocation is text-chat only** (`POST /api/brain/chat`);
-  the voice WebSocket does not route by name yet.
+- **Name-invocation: text-chat + voice switch requests (since Phase
+  7).** Text chat routes by name (`POST /api/brain/chat`); the voice
+  WebSocket routes switch requests by name ("یونیکا کو بلاؤ" /
+  "switch to UNIQUE" / the bare name). A leading address in a voice
+  turn is still answered by the active persona.
 - **Per-persona notes stay scoped.** Shared memories (the default)
   are identical for both personas; a note filed under one persona's
   own name is visible to that persona only — pinned by test, by
