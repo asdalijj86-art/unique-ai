@@ -37,9 +37,15 @@ recognise, so the alarm asked "صبح یا شام؟" instead of being
 created). Both are bounded, observed-variant fixes in the same
 discipline: "اللرم" joins _TOKEN_FIXES, and _fix_subh_mangling
 (alarm-context only) now also rewrites "سبھا", "صبا", "صب" and
-"صبہ" before an hour word. On the observed post-fix transcripts
-U3 would then be 5/5; fresh syntheses may still invent new
-variants — that is the residual risk, measured again below.
+"صبہ" before an hour word. Measured again (small5fix2, same day):
+3/4, 2/4, 3/4, 2/4, 3/4 — 13/20 = 65%. The round-2 fixes held
+(the سبھا transcript now creates 3/3 times), but fresh syntheses
+invented new variants each round ("ینیکہ", "ہی اونیک",
+"He, you need", hour lost, "کیلئے" fused, purpose "ت بو   کام"),
+so the score wanders 65–75% and the bounded-rule approach has
+reached its ceiling — no third iteration; the >=90% bar needs
+clearer audio (Edge TTS on a normal network, or a real mic on
+his laptop). See master-plan-2-voice-fix-report.md.
 
 The shipped default model is UNCHANGED (`base` — the old test
 test_voice.py::test_voice_status_owner_payload pins it; switching
