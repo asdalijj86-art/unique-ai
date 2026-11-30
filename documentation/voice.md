@@ -12,7 +12,7 @@ can speak, the API answers 502 naming the providers and the reasons.
 | Primary TTS | Edge TTS (`ur-PK-AsadNeural` male, `ur-PK-UzmaNeural` female) | No | MP3 24 kHz | Free Microsoft neural voices. Streaming WebSocket. |
 | Fallback TTS | Gemini TTS (`Salman` male, `Sulafat` female) | `GEMINI_API_KEY` | MP3 | Only attempted when the key is set; otherwise the chain reports "fallback unavailable: no API key". Live calls UNTESTED (no key in this VM). |
 | Local fallback TTS | Piper TTS (`ur_PK-fasih-medium` male, `ur_PK-aegis_female-medium` female) | No | WAV 22050 Hz | Offline ONNX voices, downloaded once from Hugging Face (~65 MB each) into `UNIQUE_AI_PIPER_VOICE_DIR` (default `~/.cache/unique-ai/piper-voices`). |
-| STT | faster-whisper, model `base` (env `UNIQUE_AI_WHISPER_MODEL`) | No | — | Local CPU Whisper, ~145 MB download on first use. No audio leaves the machine. `small` (~500 MB) is more accurate — measured live 2026-11-30 (see below) — select it with the env var. The shipped default stays `base`: an old test pins it (`tests/test_voice.py::test_voice_status_owner_payload`); switching the default needs that one assertion updated first. |
+| STT | faster-whisper, model `small` (env `UNIQUE_AI_WHISPER_MODEL`) | No | — | Local CPU Whisper, ~500 MB download on first use. No audio leaves the machine. The shipped default was switched from `base` to `small` on 2026-11-30: measured live 70–75% routing vs 30% for `base` (see below); `small` is ~5x slower per short utterance in this VM. `base` (~145 MB) remains selectable with the env var. |
 | VAD | Energy-based (RMS, adaptive noise floor) | No | 16 kHz PCM, 20 ms frames | No extra dependency. |
 
 The chain is Edge → Gemini (if key) → Piper. On a normal network
