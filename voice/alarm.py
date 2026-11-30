@@ -204,17 +204,23 @@ def _extract_purpose(text: str) -> str:
 
 
 def _fix_subh_mangling(text: str) -> str:
-    """Whisper renders "صبح" as "سب" (drops ح, live sample 4: "سب ساتھ
-    بجے"). In an alarm request, a "سب" token immediately before an
-    hour word is that mangling — rewrite it to "صبح" so the period
-    resolves and the purpose comes out clean. Alarm-context ONLY:
-    in ordinary chat "سب سات بجے" can mean "everyone at 7", so this
-    never runs outside :func:`parse_alarm_text`."""
+    """Whisper renders "صبح" several ways in live samples: "سب" (drops ح,
+    live sample 4: "سب ساتھ بجے"), "سبھا" (adds ا, small5fix R1+R3:
+    "سبھا ساتھ بجے" — the period never resolved, so the alarm asked
+    "صبح یا شام؟" instead of being created), "صبا" (small5fix R2),
+    "صب" (pre-fix R1) and "صبہ" (pre-fix R4). In an alarm request, any
+    of these tokens immediately before an hour word is that mangling —
+    rewrite it to "صبح" so the period resolves and the purpose comes
+    out clean. Alarm-context ONLY: in ordinary chat "سب سات بجے" can
+    mean "everyone at 7", and "صبا" is a real word (breeze / a name),
+    so this never runs outside :func:`parse_alarm_text`."""
     tokens = text.split()
     out = []
     for index, token in enumerate(tokens):
         nxt = tokens[index + 1] if index + 1 < len(tokens) else ""
-        if token == "سب" and (nxt in _URDU_NUMBERS or nxt.isdigit()):
+        if token in ("سب", "سبھا", "صبا", "صب", "صبہ") and (
+            nxt in _URDU_NUMBERS or nxt.isdigit()
+        ):
             out.append("صبح")
         else:
             out.append(token)

@@ -19,13 +19,27 @@ a fixed listed set, never fitted noise):
 
 What is deliberately NOT fixed here: one-off single-letter
 manglings that gain nothing on the strict live bar ("نگا"/"لگات"
-for "لگا", "باک" for "بات", "صب"/"صبہ"/"سبھا" for "صبح") — and
-the alarm hour word itself ("سات" lost or garbled on every live
-U3 sample under both models). With these fixes the expected live
-score is ~3/4 per round (U3 degrades to a clarification question
-instead of silence); the >=90% bar still needs clearer audio
-(Edge TTS on a normal network) or a real-mic test on the user's
-laptop — see master-plan-2-voice-fix-report.md.
+for "لگا", "باک" for "بات", "یونی کا کبلہ"/"یونی کا سبات" for the
+U1/U4 name+verb — each seen once and, for U4, missing "سے" as well,
+so no token fix could route it) — and the alarm hour word itself
+("سات" lost or garbled on some live U3 samples under both models).
+With these fixes the expected live score is ~3/4 per round; the
+>=90% bar still needs clearer audio (Edge TTS on a normal network)
+or a real-mic test on the user's laptop — see
+master-plan-2-voice-fix-report.md.
+
+Round 2 of the fix (same file, 2026-11-30): the first 5 post-fix
+live rounds scored 1/4, 3/4, 3/4, 4/4, 4/4 (15/20 = 75%).
+U2 passed 5/5 (the he/ہی fix). U3 was still the weak link (2/5):
+its trigger appeared once more as "اللرم" (second ا heard as ل)
+and its period twice as "سبھا" (which the period parser did not
+recognise, so the alarm asked "صبح یا شام؟" instead of being
+created). Both are bounded, observed-variant fixes in the same
+discipline: "اللرم" joins _TOKEN_FIXES, and _fix_subh_mangling
+(alarm-context only) now also rewrites "سبھا", "صبا", "صب" and
+"صبہ" before an hour word. On the observed post-fix transcripts
+U3 would then be 5/5; fresh syntheses may still invent new
+variants — that is the residual risk, measured again below.
 
 The shipped default model is UNCHANGED (`base` — the old test
 test_voice.py::test_voice_status_owner_payload pins it; switching
@@ -75,6 +89,37 @@ def test_fix_small_alarm_trigger_routes_set_alarm():
     assert cmd.alarm.complete is True
     assert cmd.alarm.hour_24 == 7
     assert cmd.alarm.purpose == "کام"
+
+
+def test_fix_round2_alarm_trigger_allarm_variant():
+    """small5fix R2 U3: the trigger came back as "اللرم" (second ا
+    heard as ل) — the alarm was silence, not even a clarification
+    question. It normalises to الارم and the sentence parses."""
+    assert normalize_transcript("اللرم لگا دو") == "الارم لگا دو"
+    cmd = parse_voice_command("اللرم لگا دو صبا ساتھ بجے کام کے لیے")
+    assert cmd is not None
+    assert cmd.action == "set_alarm"
+    assert cmd.alarm is not None
+    assert cmd.alarm.complete is True
+    assert cmd.alarm.hour_24 == 7
+    assert cmd.alarm.purpose == "کام"
+
+
+def test_fix_round2_subh_variants_parse():
+    """small5fix R1+R3 U3 ("سبھا ساتھ بجے") asked "صبح یا شام؟"
+    instead of being created; "صبہ"/"صب" are the same class from
+    the pre-fix rounds. All resolve to صبح before an hour word
+    (alarm-context only) and the alarm is created."""
+    for variant in ("سبھا", "صبا", "صبہ", "صب"):
+        cmd = parse_voice_command(
+            f"علرم لگا دو {variant} ساتھ بجے کام کے لیے"
+        )
+        assert cmd is not None, variant
+        assert cmd.action == "set_alarm", variant
+        assert cmd.alarm is not None, variant
+        assert cmd.alarm.complete is True, variant
+        assert cmd.alarm.hour_24 == 7, variant
+        assert cmd.alarm.purpose == "کام", variant
 
 
 def test_fix_small_alarm_trigger_graceful_without_hour():

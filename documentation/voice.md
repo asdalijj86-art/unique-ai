@@ -209,9 +209,12 @@ which re-parses the raw spoken text when saving):
   "چائے"/"جائے" — only the token "لئے" is unified to "لیے".
 - Whole-token Whisper confusions measured live: "آلرم"/"الرم" ->
   "الارم", "علرم" -> "الارم" (Whisper `small`, 3/3 valid live
-  rounds, 2026-11-30), "یونکا" -> "یونیکا", "یونک" -> "یونیک",
+  rounds, 2026-11-30), "اللرم" -> "الارم" (small5fix R2, 2026-11-30),
+  "یونکا" -> "یونیکا", "یونک" -> "یونیک",
   "سبہ" -> "صبح", "ککو" -> "کو", "یونی کا" -> "یونیکا", "ساتھ
   بجے/بڑھے/بجی/بڑھی" -> "سات بجے", "کو بلو/بلاو" -> "کو بلاؤ".
+  The صبح repair in the alarm parser also covers "سب", "سبھا",
+  "صبا", "صب", "صبہ" before an hour word (alarm-context only).
 - Name-slot tolerance: every observed mangling of the names keeps
   the "یون" core, so a name-like token (`is_name_like`) counts in a
   name slot — including two-token splits of the name ("یونی کا" /
@@ -274,14 +277,28 @@ manglings ("نگا" for "لگا", "باک" for "بات") that no bounded rule
 set converges on. The alarm hour word ("سات" lost or garbled on
 every live U3 sample under both models) is the remaining systematic
 blocker. With the fixes the expected live score is ~3/4 per round
-(U3 degrades to a clarification question instead of silence). The
-remaining levers are the real Edge TTS voice on a normal network
-(clearer audio transcribes better; Edge is refused with 403 in
-this VM, so it needs his laptop) or a real-mic test on his laptop.
-`medium` was NOT measured: its 1.5 GB download stalled twice in
-this VM, and at ~2x `small`'s latency it is a poor voice model
-anyway. An utterance that does not route is never lost silently:
-it goes to the brain as chat, and an unparseable alarm is answered
+(U3 degrades to a clarification question instead of silence).
+
+**Post-fix re-measurement, same day (small5fix, 5 fresh rounds):**
+1/4, 3/4, 3/4, 4/4, 4/4 — **15/20 = 75%** (base 30%, `small`
+without fixes 42%). Per utterance: U1 4/5, U2 5/5 (the he/ہی
+wake fix catches every "He unique"/"ہی یونی" rendering), U3 2/5,
+U4 4/5. U3 was the weak link: its trigger appeared once more as
+"اللرم" and its period twice as "سبھا" (unrecognised, so the alarm
+asked "صبح یا شام؟"). Round 2 of the fix adds "اللرم" to the token
+fixes and extends the alarm-context صبح repair to "سبھا", "صبا",
+"صب", "صبہ" before an hour word; on the observed post-fix
+transcripts U3 would then be 5/5. The first `small` transcription
+of a round can take minutes under CPU contention (6 min in R1
+while a bulk OCR job held the VM) — the probe now disables its own
+keepalive pings and waits 300s for U1. The remaining levers are
+the real Edge TTS voice on a normal network (clearer audio
+transcribes better; Edge is refused with 403 in this VM, so it
+needs his laptop) or a real-mic test on his laptop. `medium` was
+NOT measured: its 1.5 GB download stalled twice in this VM, and
+at ~2x `small`'s latency it is a poor voice model anyway. An
+utterance that does not route is never lost silently: it goes to
+the brain as chat, and an unparseable alarm is answered
 with the clarification question instead of being saved wrong.
 
 ### Alarms (v3 §9)
