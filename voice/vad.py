@@ -114,6 +114,12 @@ class UtteranceCollector:
         self._silence_frames = 0
         self._in_speech = False
         self._pending = bytearray()  # pre-speech audio (leading context)
+        # Phase 7 (v3 §7, T-13): whether the LAST frame fed was speech
+        # by the VAD's verdict. The session's barge-in hardening counts
+        # CONSECUTIVE speech frames — silence inside an utterance must
+        # not count — so it reads this, not ``in_speech`` (which stays
+        # True through the trailing silence of an utterance).
+        self.last_frame_speech = False
 
     def feed(self, frame: bytes) -> tuple[str, bytes | None]:
         """Feed one 20 ms PCM frame.
@@ -132,6 +138,7 @@ class UtteranceCollector:
             else:
                 frame = frame[:FRAME_BYTES]
         speech = self.vad.is_speech(frame)
+        self.last_frame_speech = speech
         if not self._in_speech:
             if speech:
                 self._in_speech = True

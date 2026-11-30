@@ -22,6 +22,7 @@ Brain — the API layer wires the real brain in, tests inject a stub.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 
 from voice.errors import STTUnavailable
@@ -29,8 +30,16 @@ from voice.settings import VoiceSettings
 from voice.stt import Transcription, WhisperSTT
 from voice.tts import TTSService
 from voice.vad import FRAME_BYTES, UtteranceCollector
+from voice.wakeword import detect_wake_word, strip_wake_word
 
 AnswerFn = Callable[[str, str], Awaitable[str]]
+# A voice-command handler: ``async (text) -> dict | None``. It returns
+# ``{"reply": str, "event": {...}}`` when the utterance was a command
+# (the session speaks the reply and emits the event, and the brain is
+# NOT called), or None for ordinary conversation. The API layer wires
+# the real handler (alarm create, persona switch, search, open panel);
+# tests inject a stub.
+CommandFn = Callable[[str], Awaitable[dict | None]]
 
 
 class VoiceSession:
@@ -44,6 +53,22 @@ class VoiceSession:
         tts: TTSService | None = None,
         answer: AnswerFn | None = None,
         collector: UtteranceCollector | None = None,
+        # Phase 7 (v3 §7/§8, T-11/T-13/T-30):
+        wake_word_enabled: bool = False,
+        wake_word_persona: str = "",
+        command_handler: CommandFn | None = None,
+        # Barge-in hardening (T-13): how many CONSECUTIVE speech frames
+        # must arrive while speaking before the reply is cut. One frame
+        # is a blip — laptop echo of the reply's own audio, a click, a
+        # cough — and must not interrupt. Three frames (60 ms) of
+        # sustained speech is a person talking over the assistant.
+        barge_in_min_frames: int = 3,
+        # Half-spoken guard (T-13): a short transcript whose STT
+        # confidence is below this is a fragment, not a turn — the
+        # session asks the user to repeat instead of answering it as
+        # if it were complete. None confidence (stub STT) is never
+        # treated as a fragment.
+        min_confidence: float = 0.35,
     ):
         self.persona = persona
         self.settings = settings
@@ -65,17 +90,52 @@ class VoiceSession:
         self.last_error: str | None = None
         self._turn = 0  # increments per interruption, so a stale TTS
         # task can never enqueue audio for a turn that was cut off.
+        # -- Phase 7: wake word + commands + barge-in measurement ----
+        self.wake_word_enabled = wake_word_enabled
+        self.wake_word_persona = wake_word_persona
+        # True while the session is waiting for "Hey Unique" (armed
+        # and no wake word heard yet this turn).
+        self._waiting_for_wake = wake_word_enabled
+        self._command_handler = command_handler
+        self.barge_in_min_frames = max(1, barge_in_min_frames)
+        self.min_confidence = min_confidence
+        self._barge_in_frames = 0
+        self._barge_in_started_at: float | None = None
+        # Last measured barge-in latency (ms, speech onset -> TTS
+        # stopped) and the count of interruptions this session.
+        self.last_interrupt_latency_ms: float | None = None
+        self.interruptions = 0
 
     # -- lifecycle ------------------------------------------------------
 
+    def set_wake_word_enabled(self, enabled: bool) -> dict:
+        """Arm/disarm the wake word mid-call (the PWA's toggle).
+
+        Arming returns to ``waiting_for_wake``; disarming returns to
+        plain ``listening`` (every utterance is answered). This is
+        session-only — the stored preference changes through the
+        wake-word API endpoint, not here.
+        """
+        self.wake_word_enabled = bool(enabled)
+        self._waiting_for_wake = self.wake_word_enabled
+        self.state = "waiting_for_wake" if self._waiting_for_wake else "listening"
+        return {"type": "state", "state": self.state}
+
     def start_listening(self) -> dict:
-        """Begin a conversation: state ``listening``, mic live."""
-        self.state = "listening"
-        return {"type": "state", "state": "listening"}
+        """Begin a conversation: state ``listening``, mic live.
+
+        With the wake word armed, the state is ``waiting_for_wake`` —
+        the session transcribes but answers nothing until "Hey Unique"
+        is heard (T-11)."""
+        self._waiting_for_wake = self.wake_word_enabled
+        self.state = "waiting_for_wake" if self._waiting_for_wake else "listening"
+        return {"type": "state", "state": self.state}
 
     async def stop(self) -> dict:
         """End the conversation: cancel any speech, state ``idle``."""
         await self.interrupt()
+        self._barge_in_frames = 0
+        self._barge_in_started_at = None
         self.state = "idle"
         return {"type": "state", "state": "idle"}
 
@@ -105,6 +165,10 @@ class VoiceSession:
             interrupted = True
         if self.state == "speaking":
             self.state = "listening"
+        if interrupted:
+            self.interruptions += 1
+        self._barge_in_frames = 0
+        self._barge_in_started_at = None
         return interrupted
 
     # -- audio input ----------------------------------------------------
@@ -121,17 +185,39 @@ class VoiceSession:
         if event == "speech_start":
             # The dashboard uses this to show live mic activity.
             events.append({"type": "speech_start"})
-        if event == "speech_start" and self.state == "speaking":
-            # Barge-in: the user started talking over the reply.
-            if await self.interrupt():
-                events.append({"type": "interrupted"})
-                events.append({"type": "state", "state": "listening"})
+        if self.state == "speaking":
+            # Barge-in, hardened against laptop echo (T-13): the reply's
+            # own audio leaking back through the mic is a short blip,
+            # not sustained speech. Only N CONSECUTIVE speech frames
+            # cut the reply; a shorter burst — or a burst broken by
+            # silence — resets the counter.
+            if self.collector.last_frame_speech:
+                if self._barge_in_frames == 0:
+                    self._barge_in_started_at = time.monotonic()
+                self._barge_in_frames += 1
+                if self._barge_in_frames >= self.barge_in_min_frames:
+                    started_at = self._barge_in_started_at
+                    if await self.interrupt():
+                        if started_at is not None:
+                            self.last_interrupt_latency_ms = round(
+                                (time.monotonic() - started_at) * 1000, 1
+                            )
+                        events.append(
+                            {
+                                "type": "interrupted",
+                                "latency_ms": self.last_interrupt_latency_ms,
+                            }
+                        )
+                        events.append({"type": "state", "state": "listening"})
+            else:
+                self._barge_in_frames = 0
+                self._barge_in_started_at = None
         if event == "speech_end" and utterance is not None:
             events.extend(await self._handle_utterance(utterance))
         return events
 
     async def _handle_utterance(self, pcm: bytes) -> list[dict]:
-        """STT → brain → speak, for one finished utterance."""
+        """STT → (wake word / command / brain) → speak, for one utterance."""
         try:
             result: Transcription = await asyncio.to_thread(
                 self.stt.transcribe_pcm, pcm
@@ -147,8 +233,69 @@ class VoiceSession:
         ]
         if not text:
             # Silence / noise / unintelligible — nothing to answer.
-            events.append({"type": "state", "state": "listening"})
+            events.append({"type": "state", "state": self._resting_state()})
             return events
+        # -- Phase 7: wake word (T-11) ----------------------------------
+        # While waiting for the wake word, only the wake word itself
+        # wakes the session. Anything else is transcribed (the user
+        # sees it) and ignored — no brain turn, no recording kept.
+        if self._waiting_for_wake:
+            if not detect_wake_word(text):
+                events.append({"type": "state", "state": "waiting_for_wake"})
+                return events
+            self._waiting_for_wake = False
+            self.state = "listening"
+            events.append({"type": "wake_word_detected", "persona": self.persona})
+            remainder = strip_wake_word(text)
+            if not remainder:
+                # Only the wake word was spoken — prompt, don't answer
+                # an empty turn.
+                events.append({"type": "state", "state": "listening"})
+                return events
+            text = remainder
+            events.append({"type": "transcript", "text": text, "language": result.language})
+        # -- Phase 7: half-spoken guard (T-13) ---------------------------
+        # A short, low-confidence transcript is a fragment — a word cut
+        # off mid-sentence, not a turn. Ask the user to repeat instead
+        # of answering it as if it were complete. A fluent-sounding
+        # half sentence cannot be distinguished from a complete one;
+        # that limit is documented in documentation/voice.md.
+        confidence = result.language_probability
+        if (
+            confidence is not None
+            and confidence < self.min_confidence
+            and len(text) <= 6
+        ):
+            events.append(
+                {
+                    "type": "unclear",
+                    "detail": "I only caught part of that — could you say it again?",
+                }
+            )
+            events.append({"type": "state", "state": self._resting_state()})
+            return events
+        # -- Phase 7: scripted voice commands (T-30) --------------------
+        # A command executes its action; the brain is never called for
+        # it, so a command can never produce a second, chatted reply.
+        if self._command_handler is not None:
+            command = await self._command_handler(text)
+            if command is not None:
+                reply = str(command.get("reply", ""))
+                event = command.get("event") or {}
+                if event:
+                    events.append({"type": "command", **event})
+                if reply:
+                    events.append(
+                        {"type": "reply", "text": reply, "persona": self.persona}
+                    )
+                    self.state = "speaking"
+                    events.append({"type": "state", "state": "speaking"})
+                    self._turn += 1
+                    turn = self._turn
+                    self._speak_task = asyncio.create_task(self._speak(reply, turn))
+                else:
+                    events.append({"type": "state", "state": self._resting_state()})
+                return events
         if self._answer is None:
             events.append(
                 {
@@ -165,6 +312,16 @@ class VoiceSession:
         turn = self._turn
         self._speak_task = asyncio.create_task(self._speak(reply, turn))
         return events
+
+    def _resting_state(self) -> str:
+        """The state to return to after an unanswered utterance: back to
+        waiting for the wake word when armed, else listening."""
+        if self.wake_word_enabled:
+            self._waiting_for_wake = True
+            self.state = "waiting_for_wake"
+            return "waiting_for_wake"
+        self.state = "listening"
+        return "listening"
 
     async def _speak(self, text: str, turn: int) -> None:
         """Stream TTS audio for ``text`` into the audio queue.
@@ -188,11 +345,13 @@ class VoiceSession:
                 # Surface the failure as an event via a side channel:
                 # the handler polls last_error after the queue ends.
                 self.last_error = str(exc)
-                self.state = "listening"
+                self._resting_state()
             return
         if turn == self._turn:
             await self.audio_queue.put((self._speak_media_type, None))
-            self.state = "listening"
+            # Back to waiting for the wake word when armed (T-11),
+            # else listening — the next turn starts from there.
+            self._resting_state()
             self._speak_task = None
 
     # -- introspection --------------------------------------------------

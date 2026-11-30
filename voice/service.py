@@ -11,10 +11,16 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 
 from personalities.definitions import get_persona, list_personas
-from voice.session import AnswerFn, VoiceSession
+from voice.offline import describe_offline
+from voice.session import AnswerFn, CommandFn, VoiceSession
 from voice.settings import VoiceSettings, load_voice_settings, validate_settings
 from voice.stt import WhisperSTT, describe as describe_stt
 from voice.tts import TTSService
+from voice.wakeword import (
+    WAKE_WORD,
+    WakeWordConfig,
+    load_wake_word_config,
+)
 
 
 class VoiceService:
@@ -79,6 +85,19 @@ class VoiceService:
                     "server cannot observe it."
                 )
             },
+            # Phase 7 (v3 §8/§18, T-11): wake word + offline matrix.
+            "wake_word": {
+                "phrase": WAKE_WORD,
+                "enabled": load_wake_word_config(prefs).enabled,
+                "persona": load_wake_word_config(prefs).persona,
+                "note": (
+                    "Fixed wake word for BOTH assistants (user ruling). "
+                    "Detection runs locally on the transcribed text; no "
+                    "audio is stored and nothing is recorded without "
+                    "microphone permission."
+                ),
+            },
+            "offline": describe_offline(self),
         }
 
     # -- settings -------------------------------------------------------
@@ -110,6 +129,41 @@ class VoiceService:
         validate_settings(new.rate, new.volume, new.pitch)
         return new
 
+    # -- wake word (Phase 7, v3 §8) ------------------------------------
+
+    def get_wake_word_config(
+        self, prefs: dict[str, str] | None = None
+    ) -> WakeWordConfig:
+        """Effective wake-word config for the user."""
+        return load_wake_word_config(prefs)
+
+    def update_wake_word_config(
+        self,
+        prefs: dict[str, str] | None = None,
+        enabled: bool | None = None,
+        persona: str | None = None,
+    ) -> WakeWordConfig:
+        """New effective wake-word config after applying the overrides.
+
+        Validates first (ValueError on bad input). The caller persists
+        ``config.to_prefs()`` through the preferences table.
+        """
+        current = load_wake_word_config(prefs)
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError("'enabled' must be true or false.")
+        if persona is not None:
+            persona = persona.strip().lower()
+            if persona not in ("unique", "unica", ""):
+                raise ValueError("'persona' must be 'unique', 'unica' or empty.")
+        return WakeWordConfig(
+            enabled=enabled if enabled is not None else current.enabled,
+            persona=persona if persona is not None else current.persona,
+        )
+
+    def offline_capabilities(self) -> dict:
+        """The v3 §18 offline matrix (see ``voice/offline.py``)."""
+        return describe_offline(self)
+
     # -- one-shot synthesis ---------------------------------------------
 
     async def synthesize(
@@ -126,10 +180,24 @@ class VoiceService:
         persona: str,
         prefs: dict[str, str] | None = None,
         answer: AnswerFn | None = None,
+        command_handler: CommandFn | None = None,
     ) -> VoiceSession:
-        """A conversation loop for ``persona`` with its live settings."""
+        """A conversation loop for ``persona`` with its live settings.
+
+        The wake-word state comes from the user's stored config: when
+        enabled, the session starts waiting for "Hey Unique" instead
+        of answering every utterance.
+        """
         get_persona(persona)  # raises ValueError for an unknown persona
         settings = load_voice_settings(persona, prefs)
+        wake = load_wake_word_config(prefs)
         return VoiceSession(
-            persona=persona, settings=settings, stt=self.stt, tts=self.tts, answer=answer
+            persona=persona,
+            settings=settings,
+            stt=self.stt,
+            tts=self.tts,
+            answer=answer,
+            wake_word_enabled=wake.enabled,
+            wake_word_persona=wake.persona,
+            command_handler=command_handler,
         )
