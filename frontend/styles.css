@@ -140,6 +140,14 @@ input { font: inherit; }
 
 /* ---------- center / interactive world map (Phase 10, plan §7) ---------- */
 .map-search { display: flex; gap: 8px; margin-bottom: 6px; }
+.map-layers { display: flex; gap: 16px; margin: 8px 0; font-size: 13px; }
+.map-layers label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+.map-route { display: flex; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+.map-route input {
+  flex: 1; min-width: 120px; background: var(--navy-2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+}
+.map-route input:focus { outline: 2px solid var(--blue); }
 .map-search input {
   flex: 1; background: var(--navy-2); color: var(--text);
   border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
@@ -157,6 +165,15 @@ input { font: inherit; }
 .map {
   height: 420px; border: 1px solid var(--border); border-radius: 10px;
   background: var(--navy-2); overflow: hidden;
+}
+/* Phase 8 fix: city-name labels are DOM markers (renderCityMarkers),
+   not a symbol layer — white text with a black halo so the name stays
+   readable over any tile (or over the empty tile background offline).
+   pointer-events:none so labels never block map dragging. */
+.city-label {
+  font-size: 12px; font-weight: 600; color: #ffffff;
+  text-shadow: 0 1px 2px #000000, 0 0 3px #000000, 0 0 6px #000000;
+  white-space: nowrap; pointer-events: none; user-select: none;
 }
 .map-info {
   margin-top: 10px; background: var(--navy-2); border: 1px solid var(--border);

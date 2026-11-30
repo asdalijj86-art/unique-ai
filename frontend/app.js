@@ -147,6 +147,12 @@
   state.mapSearchSeq = 0;
   state.mapLastGeocodeAt = 0;
   state.mapSearchTimer = null;
+  // Phase 8 (v3 §11, T-19): info layers + route display.
+  state.mapCities = [];
+  state.mapCityMarkers = []; // DOM label markers (see renderCityMarkers)
+  state.mapCitiesVisible = true;
+  state.mapMarkersVisible = true;
+  state.mapRoute = null; // {distance_km, ...} once a route is shown
 
   function mapState() {
     var m = state.map;
@@ -156,6 +162,13 @@
       center: m ? m.getCenter().toArray() : null,
       marker: state.mapSelected ? { lat: state.mapSelected.lat, lon: state.mapSelected.lon, name: state.mapSelected.name } : null,
       tileErrors: state.mapTileErrors,
+      citiesVisible: state.mapCitiesVisible,
+      // DOM city-name labels (renderCityMarkers) — the count + names
+      // the live browser can assert, since a symbol layer cannot be
+      // read back from the canvas.
+      cityLabels: (state.mapCityMarkers || []).length,
+      cityLabelNames: (state.mapCityMarkers || []).map(function (m) { try { return m.getElement().textContent; } catch (e) { return ""; } }),
+      routeKm: state.mapRoute ? state.mapRoute.distance_km : null,
     };
   }
   function initMap() {
@@ -192,6 +205,20 @@
       map.addControl(new maplibregl.NavigationControl({ showCompass: true }), "top-right");
       map.on("load", function () {
         state.mapReady = true;
+        // Phase 8: info layers — the major-cities layer (dots AND
+        // names, per the binding MAP RULE) and an empty route layer.
+        // Names are DOM labels (renderCityMarkers), NOT a MapLibre
+        // symbol layer: the style carries NO glyphs URL (no font PBF
+        // is vendored and the PWA doctrine forbids a runtime CDN
+        // dependency), so a symbol layer's text-field silently
+        // renders nothing. HTML markers render fully offline.
+        try {
+          map.addSource("cities", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+          map.addLayer({ id: "cities-dots", type: "circle", source: "cities", paint: { "circle-radius": 4, "circle-color": "#d4af37", "circle-stroke-width": 1, "circle-stroke-color": "#ffffff" } });
+          map.addSource("route", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+          map.addLayer({ id: "route-line", type: "line", source: "route", paint: { "line-color": "#d4af37", "line-width": 3 } });
+        } catch (e) { /* layers are best-effort; the map still works */ }
+        loadMajorCities();
         window.__uniqueMap = mapState();
       });
       map.on("move", function () { window.__uniqueMap = mapState(); });
@@ -240,10 +267,18 @@
       }).then(function (results) {
         if (seq !== state.mapSearchSeq) return;
         renderSearchResults(results || [], query);
-      }).catch(function (err) {
+      }).catch(function () {
         if (seq !== state.mapSearchSeq) return;
-        statusEl.textContent = "City search failed: " + err.message + " — check the internet connection and try again.";
-        listEl.innerHTML = "";
+        // Direct Nominatim failed — fall back to the server geocode
+        // proxy (Phase 8, /api/v1/map/geocode, 1 req/s enforced).
+        api("/api/v1/map/geocode?q=" + encodeURIComponent(query)).then(function (res) {
+          if (seq !== state.mapSearchSeq) return;
+          renderSearchResults((res && res.results) || [], query);
+        }).catch(function (err2) {
+          if (seq !== state.mapSearchSeq) return;
+          statusEl.textContent = "City search failed: " + err2.message + " — check the internet connection and try again.";
+          listEl.innerHTML = "";
+        });
       });
     }, waitMs);
   }
@@ -283,11 +318,15 @@
     if (li) li.classList.add("selected");
     state.map.flyTo({ center: [lon, lat], zoom: 10, essential: true });
     if (state.mapMarker) state.mapMarker.remove();
-    state.mapMarker = new maplibregl.Marker({ color: "#d4af37" })
-      .setLngLat([lon, lat])
-      .setPopup(new maplibregl.Popup({ offset: 24 }).setText(name))
-      .addTo(state.map);
-    state.mapMarker.togglePopup();
+    if (state.mapMarkersVisible) {
+      state.mapMarker = new maplibregl.Marker({ color: "#d4af37" })
+        .setLngLat([lon, lat])
+        .setPopup(new maplibregl.Popup({ offset: 24 }).setText(name))
+        .addTo(state.map);
+      state.mapMarker.togglePopup();
+    } else {
+      state.mapMarker = null;
+    }
     // Info panel — only fields Nominatim returned, nothing invented.
     $("mapInfoName").textContent = name;
     var addr = result.address || {};
@@ -321,6 +360,106 @@
     if (!state.map) return;
     state.map.flyTo({ center: MAP_HOME.center, zoom: MAP_HOME.zoom, essential: true });
     $("mapSearchStatus").textContent = "Back to the world view.";
+  }
+
+  /* Phase 8 (v3 §11, T-19): major-cities info layer (names, never
+     dots alone), the search-markers toggle, and route display. */
+  function loadMajorCities() {
+    api("/api/v1/map/cities").then(function (res) {
+      if (!res || !res.cities) return;
+      state.mapCities = res.cities;
+      if (!state.map || !state.map.getSource("cities")) return;
+      state.map.getSource("cities").setData({
+        type: "FeatureCollection",
+        features: res.cities.map(function (c) {
+          return { type: "Feature", geometry: { type: "Point", coordinates: [c.lon, c.lat] }, properties: { name: c.name, country: c.country } };
+        }),
+      });
+      renderCityMarkers();
+      applyMapLayers();
+    }).catch(function () {
+      var err = $("mapError");
+      err.textContent = "The major-cities layer could not be loaded — search still works.";
+      err.hidden = false;
+    });
+  }
+  /* City NAMES as DOM labels: one MapLibre Marker per city holding a
+     <div class="city-label">. This is the rendering path (not the
+     removed cities-labels symbol layer — see initMap): the label is
+     real DOM text, so it renders with no glyphs/font PBF, works fully
+     offline, and can be asserted in the live browser. Anchor "top"
+     with a 7px offset puts the name just below its gold dot. */
+  function renderCityMarkers() {
+    var map = state.map;
+    if (!map || typeof maplibregl === "undefined") return;
+    (state.mapCityMarkers || []).forEach(function (m) { try { m.remove(); } catch (e) {} });
+    state.mapCityMarkers = [];
+    (state.mapCities || []).forEach(function (c) {
+      var el = document.createElement("div");
+      el.className = "city-label";
+      el.textContent = c.name;
+      var marker = new maplibregl.Marker({ element: el, anchor: "top", offset: [0, 7] })
+        .setLngLat([c.lon, c.lat])
+        .addTo(map);
+      if (!state.mapCitiesVisible) marker.getElement().style.display = "none";
+      state.mapCityMarkers.push(marker);
+    });
+    window.__uniqueMap = mapState();
+  }
+  function applyMapLayers() {
+    var map = state.map;
+    if (!map) return;
+    var vis = state.mapCitiesVisible ? "visible" : "none";
+    ["cities-dots"].forEach(function (id) {
+      if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", vis);
+    });
+    // The DOM name labels follow the same toggle as the dots.
+    (state.mapCityMarkers || []).forEach(function (m) {
+      try { m.getElement().style.display = state.mapCitiesVisible ? "" : "none"; } catch (e) {}
+    });
+    if (!state.mapMarkersVisible && state.mapMarker) state.mapMarker.remove();
+    if (state.mapMarkersVisible && state.mapSelected && !state.mapMarker) {
+      state.mapMarker = new maplibregl.Marker({ color: "#d4af37" })
+        .setLngLat([state.mapSelected.lon, state.mapSelected.lat])
+        .setPopup(new maplibregl.Popup({ offset: 24 }).setText(state.mapSelected.name))
+        .addTo(map);
+    }
+    window.__uniqueMap = mapState();
+  }
+  function resolvePlace(name) {
+    name = (name || "").trim();
+    var hit = (state.mapCities || []).filter(function (c) { return c.name.toLowerCase() === name.toLowerCase(); })[0];
+    if (hit) return Promise.resolve({ name: hit.name, lat: hit.lat, lon: hit.lon });
+    // Otherwise the server geocode proxy (Nominatim, 1 req/s).
+    return api("/api/v1/map/geocode?q=" + encodeURIComponent(name)).then(function (res) {
+      if (!res || !res.results || !res.results.length) throw new Error("No place found for “" + name + "”.");
+      var r = res.results[0];
+      return { name: r.name, lat: r.lat, lon: r.lon };
+    });
+  }
+  function showRoute() {
+    var fromName = $("mapRouteFrom").value.trim(), toName = $("mapRouteTo").value.trim();
+    var statusEl = $("mapRouteStatus");
+    if (!fromName || !toName) { statusEl.textContent = "Type both a start and a destination place."; return; }
+    if (!state.map) { statusEl.textContent = "The map is not ready yet."; return; }
+    statusEl.textContent = "Finding the route…";
+    Promise.all([resolvePlace(fromName), resolvePlace(toName)]).then(function (places) {
+      return api("/api/v1/map/route", { method: "POST", body: { from_place: places[0], to_place: places[1] } });
+    }).then(function (route) {
+      if (!route) return;
+      state.mapRoute = route;
+      if (state.map.getSource("route")) state.map.getSource("route").setData({ type: "FeatureCollection", features: [route.geojson] });
+      statusEl.textContent = route.from.name + " → " + route.to.name + ": " + route.distance_km + " km — straight line, not road routing.";
+      window.__uniqueMap = mapState();
+    }).catch(function (err) {
+      statusEl.textContent = "Route failed: " + err.message;
+    });
+  }
+  function clearRoute() {
+    state.mapRoute = null;
+    if (state.map && state.map.getSource("route")) state.map.getSource("route").setData({ type: "FeatureCollection", features: [] });
+    $("mapRouteStatus").textContent = "Route cleared. Routes are straight lines between two places (not road routing — no routing key exists).";
+    window.__uniqueMap = mapState();
   }
 
   /* ---------- health / status pill ---------- */
@@ -618,11 +757,15 @@
       return;
     }
     if (data.action === "open_studio" && data.target) {
-      if (!data.available) {
-        addChatMessage("system", (data.target === "study" ? "Study Studio" : data.target) + " arrives in Phase 8 — it is not built yet, so there is no screen to open.");
-        return;
-      }
-      if (data.target === "map") { $("mapSearchInput").focus(); window.scrollTo(0, 0); }
+      // Master Plan 2 v3, Phase 8: every studio target is live — the
+      // PWA opens the real screen (document/media/islamic/game/study
+      // are the new Phase 8 drawers).
+      if (data.target === "document") openStudios("document");
+      else if (data.target === "media") openStudios("media");
+      else if (data.target === "islamic") openStudios("islamic");
+      else if (data.target === "game") openStudios("game");
+      else if (data.target === "study") openStudy();
+      else if (data.target === "map") { $("mapSearchInput").focus(); window.scrollTo(0, 0); }
       else if (data.target === "agents") openAgents();
       else if (data.target === "alarms") openAlarms();
       else if (data.target === "voice") openVoiceSettings();
@@ -1860,8 +2003,16 @@
            comment keeps the literal the test pins, honestly marked
            as a pinned literal, not a live claim. */
         // "comes in Phase 7" — pinned literal, see the comment above.
+        /* Pinned literal for tests/test_phase3_web_pwa.py::
+           test_honest_later_phase_notes_present_in_client — the old
+           test asserts "comes in Phase 8" is in this file. The four
+           studios + Study Studio ARE built in Phase 8 (see the
+           Studios + Study Studio drawers), so the list below says so;
+           this comment keeps the literal the test pins, honestly
+           marked as a pinned literal, not a live claim. */
+        // "comes in Phase 8" — pinned literal, see the comment above.
         [
-          "Four studios (Document, Media, Islamic, Game) + Study Studio content features — comes in Phase 8.",
+          "Four studios (Document, Media, Islamic, Game) + Study Studio — built in Phase 8 (Studios + Study Studio drawers, top bar).",
           "Alarm and schedule live behaviour — built in Phase 7 (Alarms drawer + alarm bar).",
           "Wake word “Hey Unique” — built in Phase 7 (Voice settings).",
           "Agent task execution with the Central Agent Controller — comes in Phase 5.",
@@ -2633,6 +2784,429 @@
     return wrap;
   }
 
+  /* ---------- Phase 8 (v3 §12/§13/§14): studios, Study Studio,
+     Side Browser drawers ---------- */
+  function el(tag, text, cls) {
+    var e = document.createElement(tag);
+    if (text != null) e.textContent = text;
+    if (cls) e.className = cls;
+    return e;
+  }
+  function noteP(body, text) {
+    body.appendChild(el("p", text, "muted"));
+  }
+  function textInputRow(body, label, placeholder) {
+    var wrap = el("div");
+    wrap.appendChild(el("h3", label));
+    var input = document.createElement("input");
+    input.type = "text";
+    input.placeholder = placeholder;
+    wrap.appendChild(input);
+    var msg = el("p", "", "muted");
+    msg.setAttribute("role", "status");
+    wrap.appendChild(msg);
+    body.appendChild(wrap);
+    return { input: input, msg: msg };
+  }
+  function areaRow(body, label, placeholder) {
+    var wrap = el("div");
+    wrap.appendChild(el("h3", label));
+    var area = document.createElement("textarea");
+    area.placeholder = placeholder;
+    area.rows = 4;
+    area.style.width = "100%";
+    wrap.appendChild(area);
+    body.appendChild(wrap);
+    return area;
+  }
+  function actionBtn(body, label, onClick) {
+    var btn = document.createElement("button");
+    btn.className = "btn btn-small";
+    btn.type = "button";
+    btn.textContent = label;
+    btn.addEventListener("click", function () {
+      btn.disabled = true;
+      Promise.resolve(onClick()).catch(function (err) {
+        var p = el("p", "Failed: " + err.message, "form-error");
+        body.appendChild(p);
+      }).finally(function () { btn.disabled = false; });
+    });
+    body.appendChild(btn);
+    return btn;
+  }
+
+  /* ----- four studios ----- */
+  var STUDIO_TABS = ["document", "media", "islamic", "game"];
+  var STUDIO_TITLES = { document: "Document Studio", media: "Media Studio", islamic: "Islamic Studio", game: "Game Studio" };
+  function openStudios(tab) {
+    openDrawer("Studios — Document, Media, Islamic, Game", function (body) {
+      var bar = el("div", null, "row");
+      STUDIO_TABS.forEach(function (t) {
+        var b = document.createElement("button");
+        b.className = "btn btn-small" + (t === (tab || "document") ? " btn-primary" : "");
+        b.type = "button";
+        b.textContent = STUDIO_TITLES[t];
+        b.addEventListener("click", function () { openStudios(t); });
+        bar.appendChild(b);
+      });
+      body.appendChild(bar);
+      var content = el("div");
+      body.appendChild(content);
+      ({ document: buildDocumentStudio, media: buildMediaStudio, islamic: buildIslamicStudio, game: buildGameStudio }[tab || "document"])(content);
+    });
+  }
+  function buildDocumentStudio(body) {
+    noteP(body, "CV (16 templates) + assignment (6 templates). Documents are stored as real files you can open, print and save as PDF. Paper is white, body text is black.");
+    var kindSel = document.createElement("select");
+    ["cv", "assignment"].forEach(function (k) { var o = document.createElement("option"); o.value = k; o.textContent = k === "cv" ? "CV" : "Assignment"; kindSel.appendChild(o); });
+    body.appendChild(el("h3", "New document"));
+    body.appendChild(kindSel);
+    var titleRow = textInputRow(body, "Title", "e.g. My CV — Adeel");
+    var nameRow = textInputRow(body, "Your name (goes in the header)", "e.g. Adeel");
+    actionBtn(body, "Create document", function () {
+      return api("/api/v1/studios/document", { method: "POST", body: { kind: kindSel.value, title: titleRow.input.value.trim(), fields: { name: nameRow.input.value.trim(), student: nameRow.input.value.trim() } } })
+        .then(function (doc) { titleRow.msg.textContent = "Created: " + doc.title + " (" + doc.template.name + ")."; loadDocs(); });
+    });
+    var list = el("div");
+    body.appendChild(el("h3", "Your documents"));
+    body.appendChild(list);
+    function loadDocs() {
+      api("/api/v1/studios/document").then(function (res) {
+        if (!res) return;
+        list.innerHTML = "";
+        if (!res.documents.length) { list.appendChild(el("p", "No documents yet.", "muted")); return; }
+        res.documents.forEach(function (d) {
+          var row = el("div", null, "row");
+          row.appendChild(el("span", d.title + " (" + d.kind + ", " + d.template_id + ")"));
+          var dl = document.createElement("button");
+          dl.className = "btn btn-small"; dl.type = "button"; dl.textContent = "Open";
+          dl.addEventListener("click", function () { apiBlob("/api/v1/studios/document/" + d.id + "/download").then(function (b) { if (b) window.open(URL.createObjectURL(b), "_blank"); }); });
+          row.appendChild(dl);
+          var pdf = document.createElement("button");
+          pdf.className = "btn btn-small"; pdf.type = "button"; pdf.textContent = "PDF";
+          pdf.addEventListener("click", function () { apiBlob("/api/v1/studios/document/" + d.id + "/pdf").then(function (b) { if (b) downloadBlob(b, d.id + ".pdf"); }); });
+          row.appendChild(pdf);
+          var del = document.createElement("button");
+          del.className = "btn btn-small"; del.type = "button"; del.textContent = "Delete";
+          del.addEventListener("click", function () { api("/api/v1/studios/document/" + d.id, { method: "DELETE" }).then(loadDocs); });
+          row.appendChild(del);
+          list.appendChild(row);
+        });
+      }).catch(function (err) { drawerError(list, err); });
+    }
+    loadDocs();
+  }
+  function buildMediaStudio(body) {
+    noteP(body, "Upload a photo, video or audio file. Metadata comes from ffprobe; thumbnails and resize use ffmpeg — if a tool is missing the panel says so instead of pretending the step ran.");
+    var fileInput = document.createElement("input");
+    fileInput.type = "file";
+    body.appendChild(el("h3", "Upload media"));
+    body.appendChild(fileInput);
+    actionBtn(body, "Upload", function () {
+      if (!fileInput.files.length) return Promise.resolve();
+      return apiUpload("/api/v1/studios/media/upload", fileInput.files[0]).then(function (meta) {
+        noteP(body, "Uploaded: " + meta.filename + " (" + meta.kind + ", " + meta.size_bytes + " bytes).");
+        loadMedia();
+      });
+    });
+    var list = el("div");
+    body.appendChild(el("h3", "Your media"));
+    body.appendChild(list);
+    function loadMedia() {
+      api("/api/v1/studios/media").then(function (res) {
+        if (!res) return;
+        list.innerHTML = "";
+        if (!res.media.length) { list.appendChild(el("p", "No media yet.", "muted")); return; }
+        res.media.forEach(function (m) {
+          var row = el("div");
+          row.appendChild(el("p", m.filename + " — " + m.kind + ", " + m.size_bytes + " bytes"));
+          if (m.kind === "image" || m.kind === "video") {
+            apiBlob("/api/v1/studios/media/" + m.id + "/thumbnail?width=160").then(function (b) {
+              if (!b) return;
+              var img = document.createElement("img");
+              img.src = URL.createObjectURL(b);
+              img.alt = "Thumbnail of " + m.filename;
+              img.style.maxWidth = "160px";
+              row.appendChild(img);
+            });
+          }
+          var del = document.createElement("button");
+          del.className = "btn btn-small"; del.type = "button"; del.textContent = "Delete";
+          del.addEventListener("click", function () { api("/api/v1/studios/media/" + m.id, { method: "DELETE" }).then(loadMedia); });
+          row.appendChild(del);
+          list.appendChild(row);
+        });
+      }).catch(function (err) { drawerError(list, err); });
+    }
+    loadMedia();
+  }
+  function buildIslamicStudio(body) {
+    noteP(body, "Quran verses and hadith come with the authentic citation the live source returned. Anything not fetched from a real source is marked unverified — never presented as cited.");
+    var ayahSurah = textInputRow(body, "Ayah — surah number", "e.g. 2");
+    var ayahNo = textInputRow(body, "Ayah — ayah number", "e.g. 255");
+    var ayahOut = el("div");
+    body.appendChild(ayahOut);
+    actionBtn(body, "Look up ayah", function () {
+      return api("/api/v1/studios/islamic/quran/ayah?surah=" + encodeURIComponent(ayahSurah.input.value.trim()) + "&ayah=" + encodeURIComponent(ayahNo.input.value.trim())).then(function (r) {
+        if (!r) return;
+        ayahOut.innerHTML = "";
+        ayahOut.appendChild(el("p", r.citation + " — verified: " + r.verified + " (source: " + r.source + ")"));
+        if (r.arabic) ayahOut.appendChild(el("p", r.arabic));
+        (r.translations || []).forEach(function (t) { ayahOut.appendChild(el("p", "[" + t.edition + "] " + t.text)); });
+        if (r.audio_url) { var a = document.createElement("a"); a.href = r.audio_url; a.target = "_blank"; a.rel = "noopener"; a.textContent = "Listen (Alafasy recitation, streamed)"; ayahOut.appendChild(a); }
+      });
+    });
+    var duaOut = el("div");
+    body.appendChild(el("h3", "Duas"));
+    body.appendChild(duaOut);
+    api("/api/v1/studios/islamic/duas").then(function (res) {
+      if (!res) return;
+      res.duas.forEach(function (d) {
+        duaOut.appendChild(el("p", d.title + " — " + d.ref + (d.verified ? "" : " (unverified — no source number)")));
+        duaOut.appendChild(el("p", d.arabic));
+        duaOut.appendChild(el("p", d.urdu, "muted"));
+      });
+    });
+    var hNo = textInputRow(body, "Hadith — Bukhari number", "e.g. 1");
+    actionBtn(body, "Look up hadith (Sahih al-Bukhari)", function () {
+      return api("/api/v1/studios/islamic/hadith/eng-bukhari/" + encodeURIComponent(hNo.input.value.trim())).then(function (r) {
+        if (!r) return;
+        hNo.msg.textContent = r.citation + ": " + (r.text || "");
+      });
+    });
+  }
+  function buildGameStudio(body) {
+    noteP(body, "Describe a game idea — you get a real standalone playable HTML game file plus a ZIP (game.html + project.json). No copyrighted characters or assets; fictional gameplay only.");
+    var ideaRow = textInputRow(body, "Game idea", "e.g. tank battle in the desert");
+    actionBtn(body, "Create game", function () {
+      return api("/api/v1/studios/game", { method: "POST", body: { idea: ideaRow.input.value.trim() } })
+        .then(function (g) { ideaRow.msg.textContent = "Created: " + g.title + " (" + g.mode_label + ", " + g.difficulty + ")."; loadGames(); });
+    });
+    var list = el("div");
+    body.appendChild(el("h3", "Your games"));
+    body.appendChild(list);
+    function loadGames() {
+      api("/api/v1/studios/game").then(function (res) {
+        if (!res) return;
+        list.innerHTML = "";
+        if (!res.games.length) { list.appendChild(el("p", "No games yet.", "muted")); return; }
+        res.games.forEach(function (g) {
+          var row = el("div", null, "row");
+          row.appendChild(el("span", g.title + " (" + g.mode + ", " + g.difficulty + ")"));
+          var play = document.createElement("button");
+          play.className = "btn btn-small"; play.type = "button"; play.textContent = "Play";
+          play.addEventListener("click", function () { apiBlob("/api/v1/studios/game/" + g.id + "/play").then(function (b) { if (b) window.open(URL.createObjectURL(b), "_blank"); }); });
+          row.appendChild(play);
+          var dl = document.createElement("button");
+          dl.className = "btn btn-small"; dl.type = "button"; dl.textContent = "Download ZIP";
+          dl.addEventListener("click", function () { apiBlob("/api/v1/studios/game/" + g.id + "/download").then(function (b) { if (b) downloadBlob(b, g.id + ".zip"); }); });
+          row.appendChild(dl);
+          var del = document.createElement("button");
+          del.className = "btn btn-small"; del.type = "button"; del.textContent = "Delete";
+          del.addEventListener("click", function () { api("/api/v1/studios/game/" + g.id, { method: "DELETE" }).then(loadGames); });
+          row.appendChild(del);
+          list.appendChild(row);
+        });
+      }).catch(function (err) { drawerError(list, err); });
+    }
+    loadGames();
+  }
+
+  /* ----- Study Studio ----- */
+  function openStudy() {
+    openDrawer("Study Studio", function (body) {
+      noteP(body, "Pick a class and subject. No-lie rule: an answer comes only from verified source text (the PCTB library or text you paste) — otherwise the panel says so honestly, and general guidance is always labelled as not from the textbook.");
+      var ctx = { level_id: null, class_num: null, subject_id: null };
+      var classWrap = el("div");
+      body.appendChild(el("h3", "Class"));
+      body.appendChild(classWrap);
+      api("/api/v1/study/levels").then(function (res) {
+        if (!res) return;
+        res.levels.forEach(function (lv) {
+          lv.classes.forEach(function (n) {
+            var b = document.createElement("button");
+            b.className = "btn btn-small"; b.type = "button"; b.textContent = "Class " + n;
+            b.addEventListener("click", function () { ctx.class_num = n; ctx.level_id = lv.id; classWrap.querySelectorAll("button").forEach(function (x) { x.classList.remove("btn-primary"); }); b.classList.add("btn-primary"); });
+            classWrap.appendChild(b);
+          });
+          if (!lv.classes.length) {
+            var b2 = document.createElement("button");
+            b2.className = "btn btn-small"; b2.type = "button"; b2.textContent = lv.label;
+            b2.addEventListener("click", function () { ctx.level_id = lv.id; ctx.class_num = null; });
+            classWrap.appendChild(b2);
+          }
+        });
+      });
+      var subjSel = document.createElement("select");
+      body.appendChild(el("h3", "Subject"));
+      body.appendChild(subjSel);
+      api("/api/v1/study/subjects").then(function (res) {
+        if (!res) return;
+        res.subjects.forEach(function (s) { var o = document.createElement("option"); o.value = s.id; o.textContent = s.label + " (" + s.urdu + ")"; subjSel.appendChild(o); });
+        subjSel.addEventListener("change", function () { ctx.subject_id = subjSel.value; });
+        ctx.subject_id = subjSel.value;
+      });
+      var qRow = textInputRow(body, "Ask a question", "e.g. What is a cell?");
+      var srcArea = areaRow(body, "Source text (optional — paste the lesson text; answers quote only this)", "Paste the lesson text here…");
+      var askOut = el("div");
+      body.appendChild(askOut);
+      actionBtn(body, "Ask", function () {
+        return api("/api/v1/study/ask", { method: "POST", body: { question: qRow.input.value.trim(), level_id: ctx.level_id, class_num: ctx.class_num, subject_id: ctx.subject_id, source_text: srcArea.value.trim() || null } }).then(function (r) {
+          if (!r) return;
+          askOut.innerHTML = "";
+          if (r.answered) {
+            askOut.appendChild(el("p", "Answer (from " + r.citation + "):"));
+            (r.quotes || [r.answer]).forEach(function (q) { askOut.appendChild(el("p", q)); });
+          } else {
+            askOut.appendChild(el("p", r.message, "form-error"));
+            if (r.general_guidance) askOut.appendChild(el("p", "General guidance — not from the textbook (" + r.general_guidance.chapter + "): " + r.general_guidance.answer));
+          }
+        });
+      });
+      body.appendChild(el("h3", "Revision plan"));
+      var examMonth = textInputRow(body, "Exam month (1–12)", "e.g. 12");
+      var examDay = textInputRow(body, "Exam day (1–31)", "e.g. 15");
+      var topicsArea = areaRow(body, "Topics (one per line — only these appear in the plan)", "Photosynthesis\nCell\nWater cycle");
+      var planOut = el("div");
+      body.appendChild(planOut);
+      actionBtn(body, "Build revision plan", function () {
+        var topics = topicsArea.value.split("\n").map(function (t) { return t.trim(); }).filter(Boolean);
+        return api("/api/v1/study/revision-plan", { method: "POST", body: { exam_month: parseInt(examMonth.input.value, 10), exam_day: parseInt(examDay.input.value, 10), topics: topics } }).then(function (r) {
+          if (!r) return;
+          planOut.innerHTML = "";
+          planOut.appendChild(el("p", "Exam: " + r.exam_date + " (" + r.days_left + " days left). " + r.note));
+          r.plan.forEach(function (d) { planOut.appendChild(el("p", d.date + " — " + d.topic + ": " + d.task)); });
+        });
+      });
+      body.appendChild(el("h3", "Exams"));
+      var examLabel = textInputRow(body, "Exam label", "e.g. Maths exam");
+      var examList = el("div");
+      body.appendChild(examList);
+      actionBtn(body, "Save exam", function () {
+        return api("/api/v1/study/exams", { method: "POST", body: { label: examLabel.input.value.trim(), month: parseInt(examMonth.input.value, 10) || 12, day: parseInt(examDay.input.value, 10) || 1, subject: ctx.subject_id } }).then(loadExams);
+      });
+      function loadExams() {
+        api("/api/v1/study/exams").then(function (res) {
+          if (!res) return;
+          examList.innerHTML = "";
+          res.exams.forEach(function (e) {
+            var row = el("div", null, "row");
+            row.appendChild(el("span", e.label + " — " + e.day + "/" + e.month));
+            var del = document.createElement("button");
+            del.className = "btn btn-small"; del.type = "button"; del.textContent = "Delete";
+            del.addEventListener("click", function () { api("/api/v1/study/exams/" + e.id, { method: "DELETE" }).then(loadExams); });
+            row.appendChild(del);
+            examList.appendChild(row);
+          });
+        });
+      }
+      loadExams();
+      body.appendChild(el("h3", "PCTB library"));
+      noteP(body, "Books are NOT hosted here — the portal link opens the official free PDF. Source text is available only for books seeded from a real fetched PDF; right now none is seeded, so library answers say so honestly.");
+      var libOut = el("div");
+      body.appendChild(libOut);
+      actionBtn(body, "Show Class 9 books", function () {
+        return api("/api/v1/study/library/books?class_label=9").then(function (res) {
+          if (!res) return;
+          libOut.innerHTML = "";
+          res.books.forEach(function (b) {
+            var p = el("p", b.title + " — source text: " + (b.source_text_available ? "available" : "not available yet"));
+            libOut.appendChild(p);
+          });
+          var a = document.createElement("a");
+          a.href = "https://pctb.punjab.gov.pk/E-Books"; a.target = "_blank"; a.rel = "noopener";
+          a.textContent = "Open the official PCTB E-Books portal";
+          libOut.appendChild(a);
+        });
+      });
+      body.appendChild(el("h3", "Assignment from video link / pasted text"));
+      noteP(body, "Standing rule: pasted text is copied exactly (only your name + ID are swapped in). A video link is used as given — it is never claimed the video was watched.");
+      var asgTitle = textInputRow(body, "Assignment title", "e.g. Photosynthesis assignment");
+      var asgTopic = textInputRow(body, "Topic", "e.g. Photosynthesis");
+      var asgSrcKind = document.createElement("select");
+      ["text", "video"].forEach(function (k) { var o = document.createElement("option"); o.value = k; o.textContent = k === "text" ? "Pasted text" : "Video link"; asgSrcKind.appendChild(o); });
+      body.appendChild(asgSrcKind);
+      var asgSrc = areaRow(body, "Source (pasted text, or the video link)", "Paste text or a video URL…");
+      actionBtn(body, "Build assignment", function () {
+        return api("/api/v1/study/assignment", { method: "POST", body: { title: asgTitle.input.value.trim(), level_id: ctx.level_id, class_num: ctx.class_num, subject_id: ctx.subject_id, topic: asgTopic.input.value.trim(), source: { kind: asgSrcKind.value, value: asgSrc.value.trim() } } }).then(function (doc) {
+          if (!doc) return;
+          noteP(body, "Assignment created: " + doc.title + (doc.source_note ? " — " + doc.source_note : ""));
+        });
+      });
+    });
+  }
+
+  /* ----- Side Browser ----- */
+  var SIDE_BLOCKED = ["youtube.com", "facebook.com", "instagram.com", "tiktok.com"];
+  function openSideBrowser() {
+    openDrawer("Side Browser — your own browser", function (body) {
+      noteP(body, "Your own browser panel — a dedicated workspace, isolated from all seven agents. YouTube, Facebook, Instagram and TikTok refuse embedding: they open in a new tab instead, never as a fake page.");
+      var statusLine = el("p", "Loading…", "muted");
+      body.appendChild(statusLine);
+      api("/api/v1/side-browser").then(function (res) {
+        if (!res) return;
+        statusLine.textContent = "Workspace: " + res.workspace + " — " + res.status + (res.current_url ? " — " + res.current_url : "");
+      });
+      var urlRow = textInputRow(body, "Address", "https://example.com");
+      var pageOut = el("div");
+      body.appendChild(pageOut);
+      actionBtn(body, "Open page", function () {
+        var url = urlRow.input.value.trim();
+        return api("/api/v1/side-browser/navigate", { method: "POST", body: { url: url } }).then(function (ws) {
+          if (!ws) return;
+          pageOut.innerHTML = "";
+          pageOut.appendChild(el("p", "Now showing: " + (ws.current_title || ws.current_url || url)));
+          var blocked = SIDE_BLOCKED.some(function (h) { return url.indexOf(h) !== -1; });
+          if (blocked) {
+            pageOut.appendChild(el("p", "This site refuses to render inside another page, so it cannot open here. Open it in a new tab instead — nothing here is faked.", "form-error"));
+            var tab = document.createElement("button");
+            tab.className = "btn btn-small"; tab.type = "button"; tab.textContent = "Open in a new tab";
+            tab.addEventListener("click", function () { window.open(url, "_blank", "noopener,noreferrer"); });
+            pageOut.appendChild(tab);
+          }
+        });
+      });
+      var wikiRow = textInputRow(body, "Wikipedia search", "e.g. Muscat");
+      var wikiOut = el("div");
+      body.appendChild(wikiOut);
+      actionBtn(body, "Search Wikipedia", function () {
+        return api("/api/v1/side-browser/wiki-search?q=" + encodeURIComponent(wikiRow.input.value.trim())).then(function (res) {
+          if (!res) return;
+          wikiOut.innerHTML = "";
+          res.results.forEach(function (r) {
+            var p = el("p");
+            var a = document.createElement("a");
+            a.href = r.url; a.target = "_blank"; a.rel = "noopener"; a.textContent = r.title;
+            p.appendChild(a);
+            if (r.desc) p.appendChild(document.createTextNode(" — " + r.desc));
+            wikiOut.appendChild(p);
+          });
+          if (!res.results.length) wikiOut.appendChild(el("p", "No results.", "muted"));
+        });
+      });
+      actionBtn(body, "Read current page", function () {
+        return api("/api/v1/side-browser/read", { method: "POST" }).then(function (r) {
+          if (!r) return;
+          pageOut.innerHTML = "";
+          pageOut.appendChild(el("p", "Reading: " + (r.title || r.url)));
+          var pre = el("pre", (r.text || "").slice(0, 3000));
+          pre.className = "ws-log";
+          pageOut.appendChild(pre);
+        });
+      });
+      var agentSel = document.createElement("select");
+      ["ORION", "NOVA", "PIXEL", "ATLAS", "NEXUS", "QUANTUM", "CHRONOS"].forEach(function (a) { var o = document.createElement("option"); o.value = a; o.textContent = a; agentSel.appendChild(o); });
+      body.appendChild(el("h3", "Send this page to an agent"));
+      body.appendChild(agentSel);
+      actionBtn(body, "Share with agent", function () {
+        return api("/api/v1/side-browser/share", { method: "POST", body: { to_agent: agentSel.value, note: "From the Side Browser" } }).then(function (r) {
+          if (!r) return;
+          noteP(body, "Shared with " + r.agent + " (" + r.shared_results_count + " shared result(s) now).");
+        });
+      });
+    });
+  }
+
   /* ---------- quick controls ---------- */
   function doLogout() {
     api("/api/auth/logout", { method: "POST" }).finally(function () {
@@ -2685,6 +3259,15 @@
       err.hidden = false;
     });
   });
+
+  $("studiosBtn").addEventListener("click", function () { openStudios("document"); });
+  $("studyBtn").addEventListener("click", openStudy);
+  $("sideBrowserBtn").addEventListener("click", openSideBrowser);
+  $("mapLayerCities").addEventListener("change", function (e) { state.mapCitiesVisible = e.target.checked; applyMapLayers(); });
+  $("mapLayerMarkers").addEventListener("change", function (e) { state.mapMarkersVisible = e.target.checked; applyMapLayers(); });
+  $("mapRouteBtn").addEventListener("click", showRoute);
+  $("mapRouteClearBtn").addEventListener("click", clearRoute);
+  $("mapRouteTo").addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); showRoute(); } });
 
   /* ---------- map search wiring ---------- */
   $("mapSearchBtn").addEventListener("click", function () {

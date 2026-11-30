@@ -55,6 +55,9 @@
     <button id="controllerBtn" class="topbar-btn" type="button" title="Controller — task distribution, progress and handoffs">Controller</button>
     <button id="voiceSettingsBtn" class="topbar-btn" type="button" title="Voice settings — real voice configuration per persona">Voice settings</button>
     <button id="alarmsBtn" class="topbar-btn" type="button" title="Alarms — set by voice (“Alarm laga do…”) or here, fired by the chosen assistant">Alarms</button>
+    <button id="studiosBtn" class="topbar-btn" type="button" title="Studios — Document, Media, Islamic and Game Studio">Studios</button>
+    <button id="studyBtn" class="topbar-btn" type="button" title="Study Studio — classes, subjects, revision, exams and the PCTB library">Study Studio</button>
+    <button id="sideBrowserBtn" class="topbar-btn" type="button" title="Side Browser — your own browser panel, isolated from the agents">Side Browser</button>
     <button id="settingsBtn" class="topbar-btn" type="button" title="Main settings">Settings</button>
     <button id="profileBtn" class="topbar-btn" type="button" title="Profile">Profile</button>
     <button id="logoutBtn" class="topbar-btn" type="button" title="Sign out">Sign out</button>
@@ -137,6 +140,17 @@
         <dl id="mapInfoDetails" class="kv"></dl>
         <button id="mapClearBtn" class="btn btn-small" type="button">Clear marker</button>
       </div>
+      <div class="map-layers">
+        <label><input type="checkbox" id="mapLayerCities" checked> Major cities (with names)</label>
+        <label><input type="checkbox" id="mapLayerMarkers" checked> Search markers</label>
+      </div>
+      <div class="map-route">
+        <input id="mapRouteFrom" type="text" placeholder="From, e.g. Muscat" autocomplete="off" aria-label="Route start place">
+        <input id="mapRouteTo" type="text" placeholder="To, e.g. Dubai" autocomplete="off" aria-label="Route destination place">
+        <button id="mapRouteBtn" class="btn btn-small" type="button">Show route</button>
+        <button id="mapRouteClearBtn" class="btn btn-small" type="button">Clear route</button>
+      </div>
+      <p id="mapRouteStatus" class="map-status-line muted" role="status">Routes are straight lines between two places (not road routing — no routing key exists).</p>
       <p class="map-attribution muted">Tiles &copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors &middot; City search: Nominatim / OpenStreetMap &middot; Map library: MapLibre GL JS, vendored locally (see documentation/map.md).</p>
       <div class="center-live">
         <h3>Right now</h3>
