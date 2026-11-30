@@ -13,7 +13,8 @@ Two-step, backend only (the UI comes in the web-app phase, Phase 3):
 
 What is deleted: the user's memories, conversations + messages,
 preferences, projects, agent tasks, distributed tasks, sessions,
-agent permissions and WebAuthn credentials — everything personal.
+agent permissions, stored API keys and WebAuthn credentials —
+everything personal.
 
 What is RETAINED (the legal/security record limits, stated here and
 in documentation/cloud-base.md):
@@ -44,6 +45,7 @@ from database.models import (
     AccountDeletionRequest,
     AgentPermission,
     AgentTask,
+    ApiKey,
     AuditLog,
     Conversation,
     DistributedTask,
@@ -197,6 +199,7 @@ def confirm_deletion(db: SASession, user: User, password: str, confirm: bool) ->
         (DbSession, "sessions"),
         (AgentPermission, "agent_permissions"),
         (WebAuthnCredential, "webauthn_credentials"),
+        (ApiKey, "api_keys"),
     ):
         deleted[label] = db.query(model).filter(model.user_id == user_id).count()
     # Sync history + queue belong to the user and go too.
