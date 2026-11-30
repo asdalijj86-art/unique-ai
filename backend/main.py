@@ -360,12 +360,33 @@ from integrations.base import (
     IntegrationError,
     NeedsCredentialsError,
     UnsupportedActionError,
+    bind_key_resolver as bind_integration_key_resolver,
 )
 from integrations.service import (
     DraftNotFound,
     DraftNotPending,
     IntegrationNotFound,
     IntegrationService,
+)
+# Master Plan 2 v3, Phase 9 (integrations, security, privacy):
+# per-person encrypted API keys, the model-provider registry, and
+# the privacy export + post-deletion scan.
+from providers.registry import ProviderRegistry, bind_key_resolver as bind_provider_key_resolver
+from core_brain.providers.base import ChatMessage as ProviderChatMessage, ProviderError
+from security.api_keys import (
+    ApiKeyError,
+    delete_api_key,
+    get_api_key_value,
+    list_api_keys,
+    resolve_key_for_env,
+    rotate_api_key,
+    store_api_key,
+    validate_provider,
+)
+from security.privacy import (
+    RETENTION_STATEMENT,
+    export_all_user_data,
+    verify_deletion,
 )
 
 
@@ -1122,6 +1143,24 @@ class IntegrationReadRequest(BaseModel):
     params: dict = Field(default_factory=dict)
 
 
+class ApiKeyStoreRequest(BaseModel):
+    """Store / rotate one per-person API key (Master Plan 2 v3,
+    Phase 9). Validated manually so bad input is a 400, not a 422.
+    The value is encrypted server-side and NEVER returned."""
+    provider: str = Field(default="")
+    value: str = Field(default="")
+
+
+class ProviderChatRequest(BaseModel):
+    """One chat through the provider registry, with fallback
+    (supplement §2). ``provider`` selects the primary; ``fallbacks``
+    names the explicitly allowed fallbacks (the mock is never an
+    implicit fallback)."""
+    message: str = Field(default="")
+    provider: str | None = Field(default=None, max_length=32)
+    fallbacks: list[str] = Field(default_factory=list)
+
+
 class ConfirmActionRequest(BaseModel):
     """Explicit confirmation for a destructive / sensitive action
     (Phase 13, plan §12). ``confirm`` must be literally true — an
@@ -1668,6 +1707,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.workspace_manager = workspace_manager
     app.state.integration_service = integration_service
+    # Master Plan 2 v3, Phase 9 (supplement §2): one provider
+    # registry per app instance — it holds the usage counters, so it
+    # is shared, not rebuilt per request. Per-request per-person keys
+    # are bound through its context-local resolver (see the /api/v1
+    # providers routes), never by rebuilding the registry.
+    app.state.provider_registry = ProviderRegistry(settings=settings)
 
     # Security audit fix (Defect 1): a missing/invalid memory key or a
     # tampered memory ciphertext fails loudly with 503 (safe message —
@@ -2060,6 +2105,565 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         _reject_agent_context(request, db, user, "cancel account deletion")
         return {"cancelled": cancel_deletion(db, user)}
+
+    # --- Master Plan 2 v3, Phase 9: integrations, security, privacy --
+    # (v3 §16/§17/§23, supplement §2/§5; T-22/T-23/T-33/T-38.)
+    #
+    # The versioned surface for the Phase 3 dashboard. The unversioned
+    # /api/integrations/* and /api/security/* routes stay as they are
+    # (Plan 1, untouched) — v1 is the same behaviour through the new
+    # boundary, PLUS the per-person key resolver: every v1
+    # integration call runs with the owner's stored keys bound, so a
+    # stored key is used before the environment fallback.
+
+    def _v1_key_resolver(db: SASession, user_id: int):
+        """(env_var) -> stored per-person key value, or None.
+
+        Passed to ``integrations.base.bind_key_resolver`` around each
+        v1 integration call, and to the provider registry around each
+        provider call. The decrypted value never leaves this closure
+        except into a provider client.
+        """
+        def resolve(env_var: str) -> str | None:
+            return resolve_key_for_env(db, user_id, env_var)
+
+        return resolve
+
+    def _v1_provider_key_resolver(db: SASession, user_id: int):
+        """(provider_name) -> stored per-person key value, or None."""
+        def resolve(provider_name: str) -> str | None:
+            return get_api_key_value(db, user_id, provider_name)
+
+        return resolve
+
+    # --- per-person encrypted API keys (v3 §16/§17) ------------------
+    # Owner-only, agent contexts refused outright (agents must never
+    # see, change, or use the owner's keys except through a provider
+    # call the owner approved). Mutations refuse with 423 under the
+    # Master Lock. Key VALUES are never returned — listings are
+    # masked, and store/rotate return the masked row only.
+
+    @app.get("/api/v1/api-keys")
+    def api_v1_list_api_keys(
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "list API keys")
+        stored = list_api_keys(db, user.id)
+        stored_names = {k["provider"] for k in stored}
+        return {
+            "keys": stored,
+            "providers": [
+                {"name": name, "stored": name in stored_names}
+                for name in ("whatsapp", "facebook", "instagram", "tiktok", "youtube", "gmail", "drive", "calendar", "gemini")
+            ],
+            "encryption": "AES-256-GCM (UNIQUE_AI_MEMORY_KEY); values are never returned, only masked.",
+            "fallback": "Environment variables remain the legacy fallback for providers with no stored key.",
+        }
+
+    @app.post("/api/v1/api-keys", status_code=status.HTTP_201_CREATED)
+    def api_v1_store_api_key(
+        req: ApiKeyStoreRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "store an API key")
+        try:
+            name = validate_provider(req.provider)
+        except ApiKeyError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        if not (req.value or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide a 'value' (the API key to store, encrypted).",
+            )
+        try:
+            stored = store_api_key(db, user.id, name, req.value, ip_address=_client_ip(request))
+        except ApiKeyError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return stored
+
+    @app.post("/api/v1/api-keys/{provider}/rotate")
+    def api_v1_rotate_api_key(
+        provider: str,
+        req: ApiKeyStoreRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "rotate an API key")
+        if not (req.value or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide a 'value' (the new API key).",
+            )
+        try:
+            return rotate_api_key(db, user.id, provider, req.value, ip_address=_client_ip(request))
+        except ApiKeyError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.delete("/api/v1/api-keys/{provider}")
+    def api_v1_delete_api_key(
+        provider: str,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "delete an API key")
+        try:
+            deleted = delete_api_key(db, user.id, provider, ip_address=_client_ip(request))
+        except ApiKeyError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No API key is stored for provider {provider!r}.",
+            )
+        return {"deleted": provider.strip().lower()}
+
+    # --- integrations, versioned (v3 §16; T-22/T-33) ------------------
+    # Same behaviour as the unversioned /api/integrations/* routes,
+    # with the per-person key resolver bound. Draft → Confirm →
+    # Execute is unchanged: a draft executes NOTHING, and only an
+    # explicit confirm (carrying the draft id) executes it. TikTok /
+    # YouTube stay drafts-only for publishing where the official API,
+    # account permission or platform terms do not allow direct
+    # publishing — the integration clients refuse those workflows
+    # with an honest reason, never a fake success.
+
+    @app.get("/api/v1/integrations")
+    def api_v1_list_integrations(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        with bind_integration_key_resolver(_v1_key_resolver(db, user.id)):
+            integrations = integration_service.list_integrations()
+        return {
+            "integrations": integrations,
+            "note": (
+                "Statuses are honest: 'needs-credentials' until the owner stores a key "
+                "or sets the environment variable; 'connected' only after a live test "
+                "succeeds. No real credentials exist in this install — test actions run "
+                "against the mock/local provider and are labelled needs-credentials for "
+                "real connections; a real connection is never faked."
+            ),
+        }
+
+    @app.get("/api/v1/integrations/{name}")
+    def api_v1_get_integration(
+        name: str,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        with bind_integration_key_resolver(_v1_key_resolver(db, user.id)):
+            try:
+                return integration_service.detail(name)
+            except Exception as exc:
+                raise _integration_error_to_http(exc) from exc
+
+    @app.post("/api/v1/integrations/{name}/test")
+    def api_v1_test_integration(
+        name: str,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "test an integration")
+        with bind_integration_key_resolver(_v1_key_resolver(db, user.id)):
+            try:
+                result = integration_service.test(name)
+            except Exception as exc:
+                raise _integration_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            event="integration.test",
+            user_id=user.id,
+            detail=f"Integration {name}: live test {result['status']} (v1).",
+            ip_address=_client_ip(request),
+        )
+        return result
+
+    @app.post("/api/v1/integrations/{name}/read")
+    def api_v1_read_integration(
+        name: str,
+        req: IntegrationReadRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_permission(request, db, user, "integrations", f"read from {name}")
+        if not (req.action or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide an 'action' (a read-only workflow).",
+            )
+        with bind_integration_key_resolver(_v1_key_resolver(db, user.id)):
+            try:
+                result = integration_service.execute_read(name, req.action.strip(), req.params)
+            except Exception as exc:
+                raise _integration_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            "integration.read",
+            user_id=user.id,
+            detail=f"Integration {name}: read workflow {req.action.strip()} executed (v1).",
+            ip_address=_client_ip(request),
+        )
+        return result
+
+    @app.post("/api/v1/integrations/{name}/draft")
+    def api_v1_draft_integration(
+        name: str,
+        req: IntegrationDraftRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_permission(request, db, user, "integrations", f"draft for {name}")
+        if not (req.action or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide an 'action' (a mutating workflow).",
+            )
+        if not isinstance(req.payload, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Payload must be a JSON object.",
+            )
+        with bind_integration_key_resolver(_v1_key_resolver(db, user.id)):
+            try:
+                draft = integration_service.create_draft(
+                    name, req.action.strip(), req.payload, owner_id=user.id
+                )
+            except Exception as exc:
+                raise _integration_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            event="integration.draft_created",
+            user_id=user.id,
+            detail=f"Integration {name}: draft {draft.id} created for {draft.action} (v1; not sent — awaiting confirmation).",
+            ip_address=_client_ip(request),
+        )
+        return {
+            **draft.as_dict(),
+            "requires_confirmation": True,
+            "message": "Draft created — nothing was sent. Confirm it with POST /api/v1/integrations/"
+            f"{name}/confirm carrying draft_id {draft.id!r} to execute it.",
+        }
+
+    @app.post("/api/v1/integrations/{name}/confirm")
+    def api_v1_confirm_integration(
+        name: str,
+        req: IntegrationConfirmRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_permission(request, db, user, "integrations", f"confirm for {name}")
+        if not (req.draft_id or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide a 'draft_id' from a draft created for this integration.",
+            )
+        with bind_integration_key_resolver(_v1_key_resolver(db, user.id)):
+            try:
+                draft = integration_service.confirm_draft(
+                    name, req.draft_id.strip(), owner_id=user.id
+                )
+            except Exception as exc:
+                raise _integration_error_to_http(exc) from exc
+        write_audit_log(
+            db,
+            event="integration.confirmed",
+            user_id=user.id,
+            detail=f"Integration {name}: draft {draft.id} confirmed and executed ({draft.action}) (v1).",
+            ip_address=_client_ip(request),
+        )
+        return draft.as_dict()
+
+    @app.get("/api/v1/integrations/{name}/drafts")
+    def api_v1_list_integration_drafts(
+        name: str,
+        user: User = Depends(_current_owner),
+    ):
+        try:
+            integration_service.get(name)
+        except Exception as exc:
+            raise _integration_error_to_http(exc) from exc
+        return integration_service.list_drafts(user.id)
+
+    # --- model providers, versioned (supplement §2; T-33) -------------
+    # The registry view: every provider with its model, capabilities,
+    # configured-ness and key source (per-person store / environment /
+    # none) — never a key value. POST /chat answers through the
+    # primary with fallback to available+authorised alternatives
+    # only; the mock is never an implicit fallback.
+
+    @app.get("/api/v1/providers")
+    def api_v1_list_providers(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        registry = app.state.provider_registry
+        with bind_provider_key_resolver(_v1_provider_key_resolver(db, user.id)):
+            return {
+                "providers": registry.describe(),
+                "usage": registry.usage(),
+                "note": (
+                    "Usage counters are per app instance (they reset on restart). "
+                    "A provider counts as configured only when a key is present — "
+                    "per-person store first, environment second. The mock provider "
+                    "is test-only and is never an implicit fallback."
+                ),
+            }
+
+    @app.get("/api/v1/providers/usage")
+    def api_v1_providers_usage(
+        user: User = Depends(_current_owner),
+    ):
+        return {"usage": app.state.provider_registry.usage()}
+
+    @app.get("/api/v1/providers/{name}")
+    def api_v1_get_provider(
+        name: str,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        registry = app.state.provider_registry
+        if (name or "").strip().lower() not in registry.names():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Unknown AI provider {name!r}. Available: " + ", ".join(registry.names()) + ".",
+            )
+        with bind_provider_key_resolver(_v1_provider_key_resolver(db, user.id)):
+            return registry.config_for(name).__dict__ | {
+                "configured": registry.build(name).is_configured(),
+            }
+
+    @app.post("/api/v1/providers/chat")
+    def api_v1_providers_chat(
+        req: ProviderChatRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        if not (req.message or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide a 'message' to send to the provider.",
+            )
+        registry = app.state.provider_registry
+        messages = [ProviderChatMessage(role="user", content=req.message.strip())]
+        with bind_provider_key_resolver(_v1_provider_key_resolver(db, user.id)):
+            try:
+                response = registry.chat_with_fallback(
+                    messages,
+                    primary=req.provider or None,
+                    fallbacks=req.fallbacks or None,
+                )
+            except ProviderError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+                ) from exc
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+                ) from exc
+        write_audit_log(
+            db,
+            "provider.chat",
+            user_id=user.id,
+            detail=f"Provider chat answered by {response.provider} ({response.model}).",
+            ip_address=_client_ip(request),
+        )
+        return {
+            "provider": response.provider,
+            "model": response.model,
+            "text": response.text,
+            "usage": response.usage,
+        }
+
+    # --- tool registry, versioned (supplement §5) ----------------------
+    # The formal registry endpoint: every tool with its name, purpose,
+    # input/output schema, permission requirement, timeout and test
+    # case. Enforcement lives on the call path
+    # (POST /api/v1/controller/tools/{tool}/call) — an unauthorised
+    # agent call is blocked with 403 + an audit row there.
+
+    @app.get("/api/v1/tools")
+    def api_v1_tools(user: User = Depends(_current_owner)):
+        return {
+            "tools": [entry.as_dict() for entry in list_tool_entries()],
+            "enforcement": (
+                "Calls go through POST /api/v1/controller/tools/{tool}/call: "
+                "the calling agent must hold the tool's permission, "
+                "'run_code' is owner-only, and every call, denial, failure "
+                "and timeout is written to the audit log."
+            ),
+        }
+
+    # --- security status, versioned (v3 §17) ---------------------------
+    # The v1 status gathers what the dashboard's Security drawer needs
+    # in one call: Master Lock state, Emergency Stop availability,
+    # live sessions, the audit summary, per-agent permissions and the
+    # honest biometric state (platform authenticator: "not-checked" —
+    # only the browser can probe it; the server never guesses).
+
+    @app.get("/api/v1/security/status")
+    def api_v1_security_status(
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "read the security status")
+        state = lock_state(db, user.id)
+        sessions = list_sessions(db, user.id)
+        active_sessions = [s for s in sessions if s.get("active")]
+        audit_total = db.query(AuditLog).filter(AuditLog.user_id == user.id).count()
+        recent = (
+            db.query(AuditLog)
+            .filter(AuditLog.user_id == user.id)
+            .order_by(AuditLog.id.desc())
+            .limit(5)
+            .all()
+        )
+        enrolled = (
+            db.query(WebAuthnCredential)
+            .filter(WebAuthnCredential.user_id == user.id)
+            .count()
+        )
+        # Backup status (survey §3 — there is no backup status helper
+        # in security/backup.py, so the last backup is read from the
+        # audit trail, which records every backup download for real).
+        last_backup = (
+            db.query(AuditLog)
+            .filter(
+                AuditLog.user_id == user.id,
+                AuditLog.event.in_(["security.backup_created", "memory.backup"]),
+            )
+            .order_by(AuditLog.id.desc())
+            .first()
+        )
+        return {
+            **state,
+            "emergency_stop_available": True,
+            "agents": 7,
+            "backup": {
+                "last_backup_at": _iso(last_backup.created_at) if last_backup else None,
+                "last_backup_event": last_backup.event if last_backup else None,
+            },
+            "sessions": {
+                "total": len(sessions),
+                "active": len(active_sessions),
+                "devices": len({s.get("device_id") for s in sessions}),
+            },
+            "audit": {
+                "total": audit_total,
+                "recent": [
+                    {"event": row.event, "detail": row.detail or "", "created_at": _iso(row.created_at)}
+                    for row in recent
+                ],
+            },
+            "agent_permissions": get_permissions(db, user.id),
+            "biometrics": {
+                "enrolled_count": enrolled,
+                "platform_authenticator": "not-checked",
+                "note": (
+                    "Whether this device has a platform authenticator (fingerprint / "
+                    "face / PIN) can only be probed in the browser. No biometric data "
+                    "ever reaches this server."
+                ),
+            },
+        }
+
+    @app.get("/api/v1/security/audit")
+    def api_v1_security_audit(
+        request: Request,
+        event: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "read the audit trail")
+        limit = max(1, min(limit, 200))
+        offset = max(0, offset)
+        query = db.query(AuditLog).filter(AuditLog.user_id == user.id)
+        if event:
+            query = query.filter(AuditLog.event == event.strip())
+        total = query.count()
+        rows = query.order_by(AuditLog.id.desc()).offset(offset).limit(limit).all()
+        return {
+            "events": [
+                {
+                    "id": row.id,
+                    "event": row.event,
+                    "detail": row.detail or "",
+                    "user_id": row.user_id,
+                    "ip_address": row.ip_address,
+                    "created_at": _iso(row.created_at),
+                }
+                for row in rows
+            ],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @app.delete("/api/v1/security/sessions/{session_id}")
+    def api_v1_security_revoke_session(
+        session_id: int,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        # Alias of DELETE /api/v1/sessions/{id} on the security
+        # surface, so the Security drawer revokes from one place.
+        _reject_agent_context(request, db, user, "revoke a session")
+        return {"revoked": revoke_session(db, user.id, session_id)}
+
+    # --- privacy export + deletion verification (v3 §23; T-23) ---------
+    # GET /api/v1/privacy/export returns ALL of the user's personal
+    # data in one readable document (JSON + a human-readable summary
+    # on top). Stored API keys appear only as masked inventory —
+    # never a key value. The deletion flow itself stays on the
+    # existing /api/v1/account/delete/* endpoints (request with
+    # re-authentication → confirm with explicit final approval +
+    # re-authentication); GET /api/v1/privacy/deletion/scan is the
+    # post-deletion verification T-23 requires.
+
+    @app.get("/api/v1/privacy/export")
+    def api_v1_privacy_export(
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "export personal data")
+        return export_all_user_data(
+            db,
+            user.id,
+            drafts=integration_service.list_drafts(user.id),
+            ip_address=_client_ip(request),
+        )
+
+    @app.get("/api/v1/privacy/deletion/scan")
+    def api_v1_privacy_deletion_scan(
+        request: Request,
+        request_id: int | None = None,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "scan after account deletion")
+        try:
+            return verify_deletion(db, request_id=request_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    @app.get("/api/v1/privacy/retention")
+    def api_v1_privacy_retention(user: User = Depends(_current_owner)):
+        return {"retention_statement": RETENTION_STATEMENT}
 
     # --- Personas, versioned (MP2 Phase 4, v3 §3, T-3/T-4) ------------
     # The same persona surface as the Plan 1 ``/api/personas`` routes
@@ -5815,11 +6419,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db: SASession = Depends(get_db),
     ):
         # Reading a backup is allowed while locked — the owner may need
-        # it precisely when the app is stopped.
+        # it precisely when the app is stopped. The download itself is
+        # audited (supplement §7: logs hold the real events).
         _security_agent_guard(request, db, user)
-        return build_full_backup(
+        envelope = build_full_backup(
             db, user.id, integrations=integration_service.list_integrations()
         )
+        write_audit_log(
+            db,
+            "security.backup_created",
+            user_id=user.id,
+            detail=f"Full backup downloaded (id {envelope.get('id')}).",
+            ip_address=_client_ip(request),
+        )
+        return envelope
 
     @app.post("/api/security/restore")
     def security_restore_route(

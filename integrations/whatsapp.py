@@ -30,6 +30,12 @@ class WhatsAppIntegration(BaseIntegration):
             "WHATSAPP_PHONE_NUMBER_ID",
             "WhatsApp Business phone number ID (not the phone number itself)",
             where_to_get="Meta for Developers → your WhatsApp app → API Setup → Phone number ID.",
+            # An identifier, not a secret: the per-person encrypted key
+            # store cannot hold it (Phase 9), and its absence must not
+            # keep the status on "needs-credentials" once the access
+            # token is stored. It still blocks the live probe and every
+            # workflow until set (env var).
+            secret=False,
         ),
     ]
     workflows = [

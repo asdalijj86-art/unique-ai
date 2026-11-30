@@ -3,7 +3,10 @@ flow (Master Plan 1, Phase 12, plan §11).
 
 Statuses (computed from real checks only — never stored as a claim):
 
-* ``needs-credentials`` — required credentials are not configured.
+* ``needs-credentials`` — a required SECRET credential is not
+  configured (per-person stored key or env var). An unset
+  identifier (WhatsApp's phone number ID) is reported per-spec and
+  still blocks the live probe, but does not keep the status here.
 * ``not-connected`` — credentials are configured but no live test has
   succeeded yet.
 * ``connected`` — the last live ``test_connection()`` succeeded.
@@ -94,7 +97,11 @@ class IntegrationService:
             ) from exc
 
     def status_of(self, integration: BaseIntegration) -> str:
-        if integration.missing_credentials():
+        # Only a missing SECRET keeps the status on
+        # "needs-credentials": an unset identifier (WhatsApp's phone
+        # number ID) is reported per-spec and still blocks the live
+        # probe, but must not hide a stored key (Phase 9).
+        if integration.missing_secrets():
             return "needs-credentials"
         last = self._last_test.get(integration.name)
         if last is None:

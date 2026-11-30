@@ -19,10 +19,9 @@ updating a video's title.
 
 from __future__ import annotations
 
-import os
 from datetime import datetime, timezone
 
-from .base import BaseIntegration, CredentialSpec, WorkflowSpec
+from .base import BaseIntegration, CredentialSpec, WorkflowSpec, resolve_env_value
 
 
 class YouTubeIntegration(BaseIntegration):
@@ -83,7 +82,7 @@ class YouTubeIntegration(BaseIntegration):
     # YouTube is the one integration where "required" is per-workflow,
     # not global: either credential tier alone is enough to connect.
     def missing_credentials(self) -> list[str]:
-        if not (os.environ.get("YOUTUBE_API_KEY") or os.environ.get("YOUTUBE_ACCESS_TOKEN")):
+        if not (resolve_env_value("YOUTUBE_API_KEY") or resolve_env_value("YOUTUBE_ACCESS_TOKEN")):
             return ["YOUTUBE_API_KEY", "YOUTUBE_ACCESS_TOKEN"]
         return []
 
@@ -91,18 +90,18 @@ class YouTubeIntegration(BaseIntegration):
         # Search works with EITHER credential tier (API key for public
         # data, or the OAuth token) — the only workflow with an OR.
         if workflow.action == "search":
-            if os.environ.get("YOUTUBE_API_KEY") or os.environ.get("YOUTUBE_ACCESS_TOKEN"):
+            if resolve_env_value("YOUTUBE_API_KEY") or resolve_env_value("YOUTUBE_ACCESS_TOKEN"):
                 return []
             return ["YOUTUBE_API_KEY or YOUTUBE_ACCESS_TOKEN"]
         return super().missing_for_workflow(workflow)
-        key = os.environ.get("YOUTUBE_API_KEY", "")
+        key = resolve_env_value("YOUTUBE_API_KEY")
         return {"key": key} if key else {}
 
     def _oauth_headers(self) -> dict:
         return {"Authorization": f"Bearer {self._credential('YOUTUBE_ACCESS_TOKEN')}"}
 
     def _probe(self) -> dict:
-        token = os.environ.get("YOUTUBE_ACCESS_TOKEN", "")
+        token = resolve_env_value("YOUTUBE_ACCESS_TOKEN")
         if token:
             data = self._get(
                 f"{self.api_base}/channels",
@@ -132,7 +131,7 @@ class YouTubeIntegration(BaseIntegration):
                 raise ValueError("Search needs a 'q' parameter.")
             return self._get(
                 f"{self.api_base}/search",
-                headers=self._oauth_headers() if os.environ.get("YOUTUBE_ACCESS_TOKEN") else None,
+                headers=self._oauth_headers() if resolve_env_value("YOUTUBE_ACCESS_TOKEN") else None,
                 params={
                     **self._api_key_params(),
                     "part": "snippet",

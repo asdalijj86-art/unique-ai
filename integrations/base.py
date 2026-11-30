@@ -9,10 +9,14 @@ REST endpoint (see ``documentation/integrations.md``).
 
 Honesty rules enforced here, in code — not just in docs:
 
-* Credentials come ONLY from environment variables, read at call time
-  (never hardcoded, never written to a file, never logged, never
-  returned by any API response). Phase 13 will add an encrypted
-  secrets store; until then the environment is the only source.
+* Credentials come from the owner's per-person encrypted store
+  FIRST (``security/api_keys.py``, Phase 9 — resolved per request
+  through ``integrations.base.bind_key_resolver``), with environment
+  variables as the documented legacy fallback — never hardcoded,
+  never written to a file, never logged, never returned by any API
+  response). The per-person store (Phase 9) is the primary source;
+  the environment is the legacy fallback for keys the owner has not
+  stored yet.
 * ``status()`` can only report ``connected`` after a live
   ``test_connection()`` call succeeded with real credentials. With no
   credentials configured the status is ``needs-credentials``; with
@@ -34,10 +38,70 @@ Honesty rules enforced here, in code — not just in docs:
 
 from __future__ import annotations
 
+import contextvars
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import Callable, Iterator
 
 import httpx
+
+from security.memory_encryption import (
+    MemoryEncryptionError,
+    MemoryKeyMissingError,
+)
+
+
+# --- per-person key resolution (Master Plan 2 v3, Phase 9) --------------
+# Integration clients used to read credentials ONLY from environment
+# variables. Phase 9 wires the per-person encrypted store in front:
+# when a request is served for an owner who has a stored key, the
+# stored key wins; the environment variable is only the documented
+# legacy fallback. The resolver is a context-local callable
+# ``(env_var) -> str | None`` set per request by the API layer
+# (``backend/main.py`` binds it from ``security/api_keys.py``) — it
+# never leaks across requests, and when no resolver is bound the
+# behaviour is exactly the old env-only behaviour.
+_KEY_RESOLVER: contextvars.ContextVar[Callable[[str], str | None] | None] = (
+    contextvars.ContextVar("unique_ai_key_resolver", default=None)
+)
+
+
+@contextmanager
+def bind_key_resolver(
+    resolver: Callable[[str], str | None] | None,
+) -> Iterator[None]:
+    """Bind a per-person key resolver for the duration of one call
+    (one request's integration calls). ``None`` unbinds (env-only)."""
+    token = _KEY_RESOLVER.set(resolver)
+    try:
+        yield
+    finally:
+        _KEY_RESOLVER.reset(token)
+
+
+def resolve_env_value(env_var: str) -> str:
+    """The credential value for ``env_var``: the owner's stored
+    per-person key first (when a resolver is bound and has one),
+    otherwise the environment variable (legacy fallback).
+
+    A resolver failure means "no stored key" — EXCEPT a
+    key/decryption failure (``MemoryKeyMissingError`` /
+    ``MemoryEncryptionError``, e.g. a wrong or rotated
+    ``UNIQUE_AI_MEMORY_KEY``), which propagates loudly instead of
+    silently falling back to the environment value.
+    """
+    resolver = _KEY_RESOLVER.get()
+    if resolver is not None:
+        try:
+            stored = resolver(env_var)
+        except (MemoryKeyMissingError, MemoryEncryptionError):
+            raise
+        except Exception:
+            stored = None
+        if stored:
+            return stored
+    return os.environ.get(env_var, "")
 
 
 class IntegrationError(Exception):
@@ -73,6 +137,15 @@ class CredentialSpec:
     # unlocks read/search while OAuth unlocks publishing workflows).
     required: bool = True
     where_to_get: str = ""
+    # True when the value is a SECRET (an access token / API key the
+    # per-person encrypted store can hold). False for identifiers
+    # (e.g. WhatsApp's phone number ID): an identifier is not a
+    # secret, the key store deliberately cannot hold it, and its
+    # absence must not make the integration look "needs-credentials"
+    # once the real secret is stored — it is still reported per-spec
+    # (configured=false) and still blocks the live probe / workflow
+    # via missing_credentials() / missing_for_workflow().
+    secret: bool = True
 
 
 @dataclass(frozen=True)
@@ -134,16 +207,40 @@ class BaseIntegration:
     # --- credentials -------------------------------------------------
 
     def missing_credentials(self) -> list[str]:
-        """Environment variables (required ones) that are not set."""
+        """Environment variables (required ones) that are not set.
+
+        A per-person stored key counts as set: the resolver runs
+        first, so an owner with a stored key is never told they need
+        credentials they already stored."""
         return [
             spec.env_var
             for spec in self.required_credentials
-            if spec.required and not os.environ.get(spec.env_var)
+            if spec.required and not resolve_env_value(spec.env_var)
         ]
+
+    def missing_secrets(self) -> list[str]:
+        """Required SECRET credentials that are not set.
+
+        Derived from ``missing_credentials()`` — so overrides are
+        respected (YouTube's OR rule: either credential tier alone
+        is enough) — filtered to secret specs only. This is what the
+        list/detail STATUS uses: a stored per-person key lifts the
+        status, and an unset identifier (WhatsApp's phone number ID,
+        which the key store cannot hold) does not keep the
+        integration stuck on "needs-credentials". The live probe and
+        every workflow still gate on the full
+        ``missing_credentials()`` / ``missing_for_workflow()`` — an
+        unset identifier still refuses cleanly there, with its name
+        in the error.
+        """
+        secret_vars = {
+            spec.env_var for spec in self.required_credentials if spec.secret
+        }
+        return [var for var in self.missing_credentials() if var in secret_vars]
 
     def missing_for_workflow(self, workflow: WorkflowSpec) -> list[str]:
         return [
-            var for var in workflow.requires_env if not os.environ.get(var)
+            var for var in workflow.requires_env if not resolve_env_value(var)
         ]
 
     def _require_credentials(self, workflow: WorkflowSpec | None = None) -> None:
@@ -157,7 +254,7 @@ class BaseIntegration:
             raise NeedsCredentialsError(self.display_name, missing)
 
     def _credential(self, env_var: str) -> str:
-        value = os.environ.get(env_var, "")
+        value = resolve_env_value(env_var)
         if not value:
             raise NeedsCredentialsError(self.display_name, [env_var])
         return value
@@ -235,7 +332,7 @@ class BaseIntegration:
 
     def _secret_values(self) -> list[str]:
         return [
-            os.environ.get(spec.env_var, "")
+            resolve_env_value(spec.env_var)
             for spec in self.required_credentials
         ]
 
@@ -341,7 +438,7 @@ class BaseIntegration:
                     "env_var": spec.env_var,
                     "label": spec.label,
                     "required": spec.required,
-                    "configured": bool(os.environ.get(spec.env_var)),
+                    "configured": bool(resolve_env_value(spec.env_var)),
                     "where_to_get": spec.where_to_get,
                 }
                 for spec in self.required_credentials
