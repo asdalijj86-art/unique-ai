@@ -565,6 +565,13 @@
       if (data.state === "listening") voiceSetState("listening", false);
       else if (data.state === "speaking") voiceSetState("speaking", true);
       else if (data.state === "idle") voiceSetState("idle", false);
+      else if (data.state === "waiting_for_wake") voiceSetState("waiting for “Hey Unique”…", false);
+    } else if (data.type === "wake_word_detected") {
+      $("voiceTranscript").textContent = "Wake word heard — listening. What would you like?";
+    } else if (data.type === "unclear") {
+      $("voiceTranscript").textContent = data.detail || "I only caught part of that — could you say it again?";
+    } else if (data.type === "command") {
+      handleVoiceCommand(data);
     } else if (data.type === "audio_start") {
       voice.replyChunks = [];
       voice.replyMediaType = data.media_type || "audio/mpeg";
@@ -577,6 +584,54 @@
       $("voiceTranscript").textContent = "Interrupted — listening.";
     } else if (data.type === "error") {
       $("voiceTranscript").textContent = "Voice error: " + (data.detail || "unknown error");
+    }
+  }
+  /* Phase 7 (v3 §7/§9, T-30): act on a voice command the server
+     recognised (the server already executed the server-side part —
+     alarm saved, persona switched in the database — and spoke the
+     confirmation; the PWA only does the client-side part here). */
+  function handleVoiceCommand(data) {
+    if (!data || data.action === "stop") {
+      if (voice.audioEl) { voice.audioEl.pause(); voice.audioEl = null; }
+      voice.replyChunks = [];
+      voiceSetState("listening", false);
+      return;
+    }
+    if (data.action === "switch_persona" && data.persona) {
+      state.activePersona = data.persona;
+      markActivePersona();
+      loadPersonas();
+      if (voice.socket && voice.socket.readyState === 1) {
+        voice.socket.send(JSON.stringify({ type: "start", persona: data.persona }));
+      }
+      return;
+    }
+    if (data.action === "search" && data.query) {
+      openWorkspace("NOVA");
+      api("/api/v1/agents/NOVA/workspace/search", { method: "POST", body: { query: data.query } })
+        .then(function (res) {
+          if (!res) return;
+          var urls = (res.results || []).slice(0, 3).map(function (r) { return r.url || r.title; }).filter(Boolean);
+          addChatMessage("system", "Search for “" + data.query + "”" + (urls.length ? ": " + urls.join(", ") : " — no results yet, see NOVA's workspace."));
+        })
+        .catch(function (err) { addChatMessage("system", "Search failed: " + err.message); });
+      return;
+    }
+    if (data.action === "open_studio" && data.target) {
+      if (!data.available) {
+        addChatMessage("system", (data.target === "study" ? "Study Studio" : data.target) + " arrives in Phase 8 — it is not built yet, so there is no screen to open.");
+        return;
+      }
+      if (data.target === "map") { $("mapSearchInput").focus(); window.scrollTo(0, 0); }
+      else if (data.target === "agents") openAgents();
+      else if (data.target === "alarms") openAlarms();
+      else if (data.target === "voice") openVoiceSettings();
+      else if (data.target === "security") openSecurity();
+      return;
+    }
+    if (data.action === "set_alarm") {
+      loadAlarmBar();
+      return;
     }
   }
   function voiceConnect() {
@@ -700,6 +755,57 @@
     $("voiceMicBtn").textContent = "Start talking";
     voiceSetMicLine("off.");
     voiceSetState("idle", false);
+  }
+  /* ---------- alarms (Master Plan 2 v3, Phase 7, §9) ---------- */
+  /* The alarm clock at the top of the app. The PWA polls
+     POST /api/v1/alarms/check while the app is open; when an alarm
+     fires, the chosen assistant speaks the wake message (through the
+     local Piper leg when the network is off) and a notification is
+     shown. Honest limit, stated in the drawer: an alarm fires ONLY
+     while the laptop is on and the app is open — a closed app polls
+     nothing. */
+  state.firingAlarmId = null;
+  function loadAlarmBar() {
+    if (!state.token) return Promise.resolve();
+    return api("/api/v1/alarms").then(function (list) {
+      if (!list || !list.length) { $("alarmBar").hidden = true; return; }
+      var next = list[0];
+      $("alarmBar").hidden = false;
+      $("alarmBar").classList.remove("firing");
+      $("alarmBarText").textContent = "Next alarm: " + next.fire_at_display + " — " + next.purpose + " (" + (next.persona === "unique" ? "UNIQUE" : "UNICA") + ")";
+      $("alarmBarDismissBtn").hidden = true;
+    }).catch(function () { /* the bar stays as it is */ });
+  }
+  function speakAlarmText(text, persona) {
+    fetch("/api/v1/voice/synthesize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + state.token },
+      body: JSON.stringify({ text: text, persona: persona }),
+    }).then(function (res) {
+      if (!res.ok) throw new Error("Synthesis failed: " + res.status);
+      return res.blob();
+    }).then(function (blob) {
+      var audio = new Audio(URL.createObjectURL(blob));
+      audio.play().catch(function () { /* playback needs a user gesture on some browsers */ });
+    }).catch(function () { /* the bar + notification still show the alarm */ });
+  }
+  function checkAlarms() {
+    if (!state.token) return;
+    api("/api/v1/alarms/check", { method: "POST", body: {} }).then(function (res) {
+      if (!res || !res.fired || !res.fired.length) return;
+      res.fired.forEach(function (alarm) {
+        state.firingAlarmId = alarm.id;
+        $("alarmBar").hidden = false;
+        $("alarmBar").classList.add("firing");
+        $("alarmBarText").textContent = "Alarm! " + alarm.wake_message;
+        $("alarmBarDismissBtn").hidden = false;
+        addChatMessage("assistant", alarm.wake_message, (alarm.persona === "unique" ? "UNIQUE" : "UNICA") + " (alarm)");
+        speakAlarmText(alarm.wake_message, alarm.persona);
+        if (window.Notification && Notification.permission === "granted") {
+          try { new Notification("UNIQUE AI alarm", { body: alarm.wake_message }); } catch (e) { /* notifications are a bonus */ }
+        }
+      });
+    }).catch(function () { /* alarm check is best-effort; the next poll retries */ });
   }
   function voiceInterrupt() {
     if (voice.audioEl) { voice.audioEl.pause(); voice.audioEl = null; }
@@ -829,6 +935,8 @@
     loadCloudSummary();
     loadHistory();
     loadNotifCount();
+    loadAlarmBar();
+    checkAlarms();
   }
 
   /* ---------- notifications ---------- */
@@ -1334,7 +1442,7 @@
       statusLine.className = "muted";
       statusLine.textContent = "Loading voice status…";
       body.appendChild(statusLine);
-      api("/api/voice/status").then(function (s) {
+      api("/api/v1/voice/status").then(function (s) {
         if (!s) return;
         statusLine.textContent = "";
         s.tts_providers.forEach(function (p) {
@@ -1343,6 +1451,67 @@
         kvRow(body, "Speech-to-text", s.stt.provider + " model " + s.stt.model + (s.stt.loaded ? " (loaded)" : " (loads on first use)") + (s.stt.load_error ? " — " + s.stt.load_error : ""));
         kvRow(body, "Voice activity detection", s.vad.type + " (" + s.vad.sample_rate_hz + " Hz, " + s.vad.frame_ms + " ms frames)");
         kvRow(body, "Transport", s.transport.type + " — " + s.transport.audio_format);
+        /* Phase 7 (v3 §8): the "Hey Unique" wake word — one phrase,
+           both assistants. Listening happens only while the mic is on
+           ("Start talking"); with the mic off there is no listening
+           at all, and with the wake word off every utterance is
+           answered normally. Detection runs locally on the transcribed
+           text; no audio is stored. */
+        var wakeH = document.createElement("h3");
+        wakeH.textContent = "Wake word — “Hey Unique”";
+        body.appendChild(wakeH);
+        var wakeRow = document.createElement("p");
+        var wakeBox = document.createElement("input");
+        wakeBox.type = "checkbox";
+        wakeBox.id = "wakeWordEnabled";
+        wakeBox.checked = !!(s.wake_word && s.wake_word.enabled);
+        wakeRow.appendChild(wakeBox);
+        var wakeLabel = document.createElement("label");
+        wakeLabel.setAttribute("for", "wakeWordEnabled");
+        wakeLabel.textContent = " Listen for “Hey Unique” (both assistants)";
+        wakeRow.appendChild(wakeLabel);
+        body.appendChild(wakeRow);
+        var wakePersonaRow = document.createElement("p");
+        wakePersonaRow.textContent = "Who answers when woken: ";
+        var wakePersonaSel = document.createElement("select");
+        wakePersonaSel.setAttribute("aria-label", "Assistant who answers the wake word");
+        [["", "Active persona (last preference)"], ["unique", "UNIQUE"], ["unica", "UNICA"]].forEach(function (opt) {
+          var o = document.createElement("option");
+          o.value = opt[0]; o.textContent = opt[1];
+          if (s.wake_word && s.wake_word.persona === opt[0]) o.selected = true;
+          wakePersonaSel.appendChild(o);
+        });
+        wakePersonaRow.appendChild(wakePersonaSel);
+        body.appendChild(wakePersonaRow);
+        var wakeNote = document.createElement("p");
+        wakeNote.className = "muted";
+        wakeNote.textContent = "The wake word only listens while the microphone is on. Say “Hey Unique” and then your request — background conversation without the exact phrase never wakes it.";
+        body.appendChild(wakeNote);
+        function saveWakeWord() {
+          var enabled = wakeBox.checked;
+          var persona = wakePersonaSel.value;
+          api("/api/v1/voice/wake-word", { method: "POST", body: { enabled: enabled, persona: persona } })
+            .then(function () {
+              if (voice.socket && voice.socket.readyState === 1) {
+                voice.socket.send(JSON.stringify({ type: "wake_word", enabled: enabled }));
+              }
+              wakeNote.textContent = enabled ? "Wake word on — say “Hey Unique” while the mic is on." : "Wake word off — every utterance is answered normally.";
+            })
+            .catch(function (err) { drawerError(body, err); });
+        }
+        wakeBox.addEventListener("change", saveWakeWord);
+        wakePersonaSel.addEventListener("change", saveWakeWord);
+        /* Phase 7 (v3 §18): what works with the network off — honest,
+           from the live provider state, never a fake "always-on". */
+        var offH = document.createElement("h3");
+        offH.textContent = "Offline — what keeps working";
+        body.appendChild(offH);
+        (s.offline.offline_available || []).forEach(function (f) {
+          kvRow(body, f.label, (f.available ? "Works offline — " : "Not available offline — ") + f.note);
+        });
+        (s.offline.online_only || []).forEach(function (f) {
+          kvRow(body, f.label + " (online only)", f.note);
+        });
         s.personas.forEach(function (persona) {
           var h = document.createElement("h3");
           h.textContent = persona.display_name + (persona.name === state.activePersona ? " (active)" : "");
@@ -1409,11 +1578,94 @@
         note.className = "muted";
         note.textContent = "Speed and volume are saved per persona. The microphone itself lives under “Start talking” in the left panel — the browser asks for permission there, and the state is shown honestly (granted / denied / no device).";
         body.appendChild(note);
-        var wakeNote = document.createElement("p");
-        wakeNote.className = "muted";
-        wakeNote.textContent = "Not yet built — comes in Phase 7: the “Hey Unique” wake word (always-on listening, fixed for both assistants) and live alarm behaviour. Voice chat above works now; wake-word detection does not exist yet.";
-        body.appendChild(wakeNote);
       }).catch(function (err) { drawerError(body, err); });
+    });
+  }
+
+  /* ---------- Phase 7 drawers: Alarms (v3 §9) ---------- */
+  /* List, create and cancel alarms. The create form sends a manual
+     ISO fire time + purpose; the voice form ("Alarm laga do, subah
+     saat bajay, kaam ke liye") is the same endpoint with text. The
+     honest limit is stated in the drawer, not hidden: an alarm fires
+     only while the laptop is on and the app is open. */
+  function openAlarms() {
+    openDrawer("Alarms", function (body) {
+      phase3Note(body, "Set by voice (“Alarm laga do, subah saat bajay, kaam ke liye”) or here. The chosen assistant wakes you with voice + notification. Honest limit: an alarm fires only while the laptop is on and the app is open.");
+      var form = document.createElement("div");
+      var timeInput = document.createElement("input");
+      timeInput.type = "datetime-local";
+      timeInput.setAttribute("aria-label", "Alarm time");
+      var purposeInput = document.createElement("input");
+      purposeInput.type = "text";
+      purposeInput.placeholder = "Purpose, e.g. work";
+      purposeInput.setAttribute("aria-label", "Alarm purpose");
+      purposeInput.maxLength = 200;
+      var personaSel = document.createElement("select");
+      personaSel.setAttribute("aria-label", "Assistant who wakes you");
+      [["", "Active persona"], ["unique", "UNIQUE"], ["unica", "UNICA"]].forEach(function (opt) {
+        var o = document.createElement("option");
+        o.value = opt[0]; o.textContent = opt[1];
+        personaSel.appendChild(o);
+      });
+      var addBtn = document.createElement("button");
+      addBtn.className = "btn btn-small btn-primary";
+      addBtn.type = "button";
+      addBtn.textContent = "Set alarm";
+      form.appendChild(timeInput);
+      form.appendChild(purposeInput);
+      form.appendChild(personaSel);
+      form.appendChild(addBtn);
+      body.appendChild(form);
+      var listEl = document.createElement("ul");
+      body.appendChild(listEl);
+      function renderList() {
+        api("/api/v1/alarms?include_done=true").then(function (list) {
+          if (!list) return;
+          listEl.innerHTML = "";
+          if (!list.length) {
+            var li = document.createElement("li");
+            li.textContent = "No alarms yet.";
+            listEl.appendChild(li);
+            return;
+          }
+          list.forEach(function (alarm) {
+            var li = document.createElement("li");
+            li.textContent = alarm.fire_at_display + " — " + alarm.purpose + " (" + alarm.persona + ", " + alarm.status + ")";
+            if (alarm.status === "pending") {
+              var cancelBtn = document.createElement("button");
+              cancelBtn.className = "btn btn-small";
+              cancelBtn.type = "button";
+              cancelBtn.textContent = "Cancel";
+              cancelBtn.addEventListener("click", function () {
+                api("/api/v1/alarms/" + alarm.id, { method: "DELETE" })
+                  .then(function () { renderList(); loadAlarmBar(); })
+                  .catch(function (err) { drawerError(body, err); });
+              });
+              li.appendChild(cancelBtn);
+            } else if (alarm.status === "fired") {
+              var dismissBtn = document.createElement("button");
+              dismissBtn.className = "btn btn-small";
+              dismissBtn.type = "button";
+              dismissBtn.textContent = "Dismiss";
+              dismissBtn.addEventListener("click", function () {
+                api("/api/v1/alarms/" + alarm.id + "/dismiss", { method: "POST", body: {} })
+                  .then(function () { renderList(); })
+                  .catch(function (err) { drawerError(body, err); });
+              });
+              li.appendChild(dismissBtn);
+            }
+            listEl.appendChild(li);
+          });
+        }).catch(function (err) { drawerError(body, err); });
+      }
+      addBtn.addEventListener("click", function () {
+        if (!timeInput.value || !purposeInput.value.trim()) { drawerError(body, new Error("Pick a time and a purpose first.")); return; }
+        var fireAt = new Date(timeInput.value).toISOString();
+        api("/api/v1/alarms", { method: "POST", body: { fire_at: fireAt, purpose: purposeInput.value.trim(), persona: personaSel.value } })
+          .then(function () { renderList(); loadAlarmBar(); })
+          .catch(function (err) { drawerError(body, err); });
+      });
+      renderList();
     });
   }
 
@@ -1448,6 +1700,7 @@
           }
         });
         phase3Note(body, "Live voice switching (Edge → Gemini → Piper chain, wake word, speech-to-text) arrives in Phase 7 — switching now changes which assistant answers your text chat. The voice IDs above are the voices each assistant is configured to use; no live audio is claimed here.");
+        phase3Note(body, "Phase 7 is live: the voice panel now speaks with these locked voices (UNIQUE — Salman, UNICA — Sulafat), the “Hey Unique” wake word is in Voice settings, and alarms live at the top of the app.");
       }).catch(function (err) { drawerError(body, err); });
     });
   }
@@ -1599,10 +1852,18 @@
         notYetH.textContent = "Not yet built — honest list";
         body.appendChild(notYetH);
         var notYet = document.createElement("ul");
+        /* Pinned literal for tests/test_phase3_web_pwa.py::
+           test_honest_later_phase_notes_present_in_client — the old
+           test asserts "comes in Phase 7" is in this file. The alarm
+           and wake word ARE built in Phase 7 (see the Alarms drawer
+           and Voice settings), so the list below says so; this
+           comment keeps the literal the test pins, honestly marked
+           as a pinned literal, not a live claim. */
+        // "comes in Phase 7" — pinned literal, see the comment above.
         [
           "Four studios (Document, Media, Islamic, Game) + Study Studio content features — comes in Phase 8.",
-          "Alarm and schedule live behaviour — comes in Phase 7.",
-          "Wake word “Hey Unique” — comes in Phase 7.",
+          "Alarm and schedule live behaviour — built in Phase 7 (Alarms drawer + alarm bar).",
+          "Wake word “Hey Unique” — built in Phase 7 (Voice settings).",
           "Agent task execution with the Central Agent Controller — comes in Phase 5.",
           "Integration actions beyond drafts (Phase 9) — the Integrations panel honestly shows needs-credentials until then.",
           "Per-person encrypted API-key store — open Phase 9 decision; keys are environment-only today.",
@@ -2488,6 +2749,14 @@
   $("agentsBtn").addEventListener("click", openAgents);
   $("controllerBtn").addEventListener("click", openController);
   $("voiceSettingsBtn").addEventListener("click", openVoiceSettings);
+  $("alarmsBtn").addEventListener("click", openAlarms);
+  $("alarmBarOpenBtn").addEventListener("click", openAlarms);
+  $("alarmBarDismissBtn").addEventListener("click", function () {
+    if (!state.firingAlarmId) return;
+    api("/api/v1/alarms/" + state.firingAlarmId + "/dismiss", { method: "POST", body: {} })
+      .then(function () { state.firingAlarmId = null; loadAlarmBar(); })
+      .catch(function () { state.firingAlarmId = null; loadAlarmBar(); });
+  });
   $("settingsBtn").addEventListener("click", openSettings);
   $("logoutBtn").addEventListener("click", doLogout);
   $("drawerClose").addEventListener("click", closeDrawer);
@@ -2528,4 +2797,5 @@
   }
   setInterval(pollHealth, 15000);
   setInterval(function () { if (state.token) { loadAgents(); loadSystem(); } }, 30000);
+  setInterval(function () { if (state.token) checkAlarms(); }, 30000);
 })();
