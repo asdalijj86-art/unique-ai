@@ -183,12 +183,13 @@ import os
 import shutil
 import sys
 import time
+from typing import Any
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session as SASession
 
@@ -330,8 +331,12 @@ from security.account_deletion import (
     request_deletion,
 )
 from security.devices import list_devices, list_sessions, revoke_device, revoke_session
+from voice.alarm import AlarmService, alarm_to_dict
+from voice.commands import parse_voice_command
 from voice.errors import TTSError, VoiceProviderUnavailable
+from voice.offline import describe_offline
 from voice.service import VoiceService
+from voice.wakeword import WAKE_WORD
 from integrations.base import (
     IntegrationError,
     NeedsCredentialsError,
@@ -452,6 +457,35 @@ class VoiceSettingsResponse(BaseModel):
     rate: float
     volume: float
     pitch: float
+
+
+# --- Master Plan 2 v3, Phase 7 (voice, wake word, alarm, offline) -----
+# Request/response shapes for the versioned voice surface. Bad input is
+# a 400, not a 422 — the voice API promises 400 for bad input (same
+# rule as VoiceSettingsRequest / VoiceSynthesizeRequest above).
+
+
+class WakeWordRequest(BaseModel):
+    # Validated manually (not as bool/str) so bad input is a 400, not
+    # a 422 — Pydantic would coerce "yes" to True before the service
+    # ever saw it. Same rule as VoiceSettingsRequest above.
+    enabled: Any = None
+    persona: Any = None
+
+
+class WakeWordResponse(BaseModel):
+    wake_word: str
+    enabled: bool
+    persona: str
+
+
+class AlarmCreateRequest(BaseModel):
+    # Voice form: free text ("الارم لگا دو، صبح سات بجے، کام کے لیے").
+    text: str | None = Field(default=None, max_length=500)
+    # Manual form: an ISO-8601 fire time + purpose.
+    fire_at: str | None = Field(default=None, max_length=64)
+    purpose: str | None = Field(default=None, max_length=500)
+    persona: str | None = Field(default=None, max_length=16)
 
 
 class BrainSubtaskResponse(BaseModel):
@@ -3642,13 +3676,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         return voice_service.status(_voice_prefs(db, user.id))
 
-    @app.post("/api/voice/settings", response_model=VoiceSettingsResponse)
-    def set_voice_settings_route(
-        req: VoiceSettingsRequest,
-        request: Request,
-        user: User = Depends(_mutating_owner),
-        db: SASession = Depends(get_db),
-    ):
+    # Phase 7 (v3 §7): the unversioned and versioned voice routes share
+    # ONE implementation each — the v1 routes below call these helpers,
+    # so the two surfaces can never disagree.
+
+    def _apply_voice_settings(
+        req: VoiceSettingsRequest, request: Request, user: User, db: SASession
+    ) -> VoiceSettingsResponse:
+        """Validate + persist per-persona speed/volume/pitch."""
         # Voice settings are settings: owner-only, audited (Phase 13).
         _reject_agent_context(request, db, user, "change voice settings")
         persona = (req.persona or "").strip().lower()
@@ -3687,13 +3722,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return _voice_settings_response(persona, _voice_prefs(db, user.id))
 
-    @app.post("/api/voice/synthesize")
-    async def synthesize_voice_route(
-        req: VoiceSynthesizeRequest,
+    @app.post("/api/voice/settings", response_model=VoiceSettingsResponse)
+    def set_voice_settings_route(
+        req: VoiceSettingsRequest,
         request: Request,
         user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
+        return _apply_voice_settings(req, request, user, db)
+
+    async def _synthesize_response(
+        req: VoiceSynthesizeRequest, request: Request, user: User, db: SASession
+    ) -> StreamingResponse:
+        """Synthesise ``req.text`` in the persona's locked voice.
+
+        Pulls the FIRST chunk before answering: if every provider
+        fails, the client gets a real 502 naming the providers
+        instead of a 200 with an empty body.
+        """
         # Speaking needs the "voice" permission for an agent context.
         _agent_permission(request, db, user, "voice", "synthesize speech")
         text = (req.text or "").strip()
@@ -3725,9 +3771,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
             ) from exc
-        # Pull the FIRST chunk before answering: if every provider
-        # fails, the client gets a real 502 naming the providers
-        # instead of a 200 with an empty body.
         generator = voice_service.synthesize(settings, text)
         try:
             provider, media_type, first_chunk = await generator.__anext__()
@@ -3754,6 +3797,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "X-Voice-Persona": persona,
             },
         )
+
+    @app.post("/api/voice/synthesize")
+    async def synthesize_voice_route(
+        req: VoiceSynthesizeRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return await _synthesize_response(req, request, user, db)
 
     @app.websocket("/ws/voice")
     async def voice_websocket(
@@ -3812,8 +3864,106 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except HTTPException:
                 return "Sorry, I could not answer that right now."
 
+        # Phase 7 (v3 §7/§9, T-30): scripted voice commands. Runs in a
+        # worker thread (blocking DB work, same pattern as _answer
+        # above). Returns the session's command dict, or None for
+        # ordinary conversation (the brain then answers).
+        def _execute_voice_command(spoken: str) -> dict | None:
+            command = parse_voice_command(spoken)
+            if command is None:
+                return None
+            if command.action == "stop":
+                return {
+                    "reply": "Stopped.",
+                    "event": {"action": "stop"},
+                }
+            if command.action == "switch_persona":
+                target = command.target
+                previous = get_active_persona(db, user.id)
+                set_active_persona(db, user.id, target)
+                write_audit_log(
+                    db,
+                    event="persona_switch",
+                    user_id=user.id,
+                    detail=(
+                        f"Active persona switched from {previous} to "
+                        f"{target} (voice command)."
+                    ),
+                )
+                name = "UNICA" if target == "unica" else "UNIQUE"
+                return {
+                    "reply": f"Switching to {name} — she will answer from now on."
+                    if target == "unica"
+                    else f"Switching to {name} — he will answer from now on.",
+                    "event": {"action": "switch_persona", "persona": target},
+                }
+            if command.action == "set_alarm":
+                parsed = command.alarm  # AlarmParseResult, never None here
+                assert parsed is not None
+                if not parsed.complete:
+                    return {
+                        "reply": parsed.question,
+                        "event": {
+                            "action": "set_alarm",
+                            "status": "needs_clarification",
+                            "missing": parsed.missing,
+                        },
+                    }
+                alarm, _ = AlarmService(db, user.id).create_from_text(
+                    spoken, persona=get_active_persona(db, user.id)
+                )
+                assert alarm is not None  # complete parse always saves
+                write_audit_log(
+                    db,
+                    event="alarm.created",
+                    user_id=user.id,
+                    detail=(
+                        f"Alarm set by voice for {alarm.fire_at.isoformat()} "
+                        f"({alarm.purpose})."
+                    ),
+                )
+                shown = alarm_to_dict(alarm, get_active_persona(db, user.id))
+                return {
+                    "reply": (
+                        f"Alarm set for {shown['fire_at_display']} — "
+                        f"{alarm.purpose}."
+                    ),
+                    "event": {
+                        "action": "set_alarm",
+                        "status": "created",
+                        "alarm": shown,
+                    },
+                }
+            if command.action == "search":
+                return {
+                    "reply": f"Searching for {command.target}.",
+                    "event": {"action": "search", "query": command.target},
+                }
+            if command.action == "open_studio":
+                # Studios + Study Studio are Phase 8 screens — the
+                # router still returns the action, and the PWA shows
+                # the honest "comes in Phase 8" note instead of
+                # faking a screen. Live panels open for real.
+                phase8 = command.target in ("document", "media", "islamic", "game", "study")
+                return {
+                    "reply": (
+                        f"{command.detail} arrives in Phase 8 — I will open it as soon as it is built."
+                        if phase8
+                        else f"Opening {command.detail}."
+                    ),
+                    "event": {
+                        "action": "open_studio",
+                        "target": command.target,
+                        "available": not phase8,
+                    },
+                }
+            return None
+
+        async def _handle_command(spoken: str) -> dict | None:
+            return await asyncio.to_thread(_execute_voice_command, spoken)
+
         session = voice_service.new_session(
-            active_persona, prefs, answer=_answer
+            active_persona, prefs, answer=_answer, command_handler=_handle_command
         )
 
         async def _drain_audio():
@@ -3892,8 +4042,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         drain_task.cancel()
                         await asyncio.gather(drain_task, return_exceptions=True)
                         session = voice_service.new_session(
-                            requested, _voice_prefs(db, user.id), answer=_answer
+                            requested,
+                            _voice_prefs(db, user.id),
+                            answer=_answer,
+                            command_handler=_handle_command,
                         )
+                        if isinstance(data.get("wake_word"), bool):
+                            session.set_wake_word_enabled(data["wake_word"])
                         drain_task = asyncio.create_task(_drain_audio())
                         await websocket.send_json(session.start_listening())
                     else:
@@ -3902,6 +4057,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 "type": "error",
                                 "detail": "persona must be 'unique' or 'unica'.",
                             }
+                        )
+                elif kind == "wake_word":
+                    # Phase 7 (v3 §8): arm/disarm "Hey Unique" mid-call.
+                    # Session-only — the stored preference changes
+                    # through POST /api/v1/voice/wake-word, not here.
+                    if not isinstance(data.get("enabled"), bool):
+                        await websocket.send_json(
+                            {
+                                "type": "error",
+                                "detail": "'enabled' must be true or false.",
+                            }
+                        )
+                    else:
+                        await websocket.send_json(
+                            session.set_wake_word_enabled(data["enabled"])
                         )
                 elif kind == "stop":
                     await websocket.send_json(await session.stop())
@@ -3921,6 +4091,318 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await session.stop()
             except Exception:
                 pass
+
+    # --- Master Plan 2 v3, Phase 7: /api/v1 voice + wake word + alarms
+    # (v3 §7/§8/§9/§18) ------------------------------------------------
+    # Voice chain (Edge → Gemini → Piper, locked voices per persona),
+    # the fixed "Hey Unique" wake word, alarms, and the offline matrix
+    # — all on the versioned surface. The unversioned /api/voice/*
+    # routes above stay untouched and share the same helpers.
+    # Auth matrix, same as every v1 surface: no token 401, non-owner
+    # 403, unknown persona/alarm 400/404, Master Lock 423 on mutations
+    # (reads still work). Alarm firing (POST .../check) is the system
+    # keeping a promise made before the lock, not a new user change,
+    # so it uses _current_owner — a lock must never silence an alarm.
+
+    @app.get("/api/v1/voice/status")
+    def voice_v1_status_route(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return voice_service.status(_voice_prefs(db, user.id))
+
+    @app.post("/api/v1/voice/settings", response_model=VoiceSettingsResponse)
+    def set_voice_v1_settings_route(
+        req: VoiceSettingsRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return _apply_voice_settings(req, request, user, db)
+
+    @app.post("/api/v1/voice/synthesize")
+    async def synthesize_voice_v1_route(
+        req: VoiceSynthesizeRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return await _synthesize_response(req, request, user, db)
+
+    @app.get("/api/v1/voice/offline")
+    def voice_v1_offline_route(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return describe_offline(voice_service)
+
+    @app.get("/api/v1/voice/wake-word", response_model=WakeWordResponse)
+    def get_wake_word_route(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        config = voice_service.get_wake_word_config(_voice_prefs(db, user.id))
+        return WakeWordResponse(
+            wake_word=WAKE_WORD,
+            enabled=config.enabled,
+            persona=config.persona,
+        )
+
+    @app.post("/api/v1/voice/wake-word", response_model=WakeWordResponse)
+    def set_wake_word_route(
+        req: WakeWordRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "change the wake word")
+        if req.enabled is None and req.persona is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide 'enabled' or 'persona'.",
+            )
+        prefs = _voice_prefs(db, user.id)
+        try:
+            updated = voice_service.update_wake_word_config(
+                prefs, enabled=req.enabled, persona=req.persona
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        memory_service = MemoryService(db, user.id)
+        for key, value in updated.to_prefs().items():
+            memory_service.set_preference(key, value)
+        write_audit_log(
+            db,
+            "voice.wake_word_changed",
+            user_id=user.id,
+            detail=(
+                f"Wake word 'Hey Unique': enabled={updated.enabled}, "
+                f"persona={updated.persona or 'active'}."
+            ),
+            ip_address=_client_ip(request),
+        )
+        return WakeWordResponse(
+            wake_word=WAKE_WORD,
+            enabled=updated.enabled,
+            persona=updated.persona,
+        )
+
+    def _alarm_service(user: User, db: SASession) -> AlarmService:
+        return AlarmService(db, user.id)
+
+    @app.get("/api/v1/alarms")
+    def list_alarms_route(
+        include_done: bool = False,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        active = get_active_persona(db, user.id)
+        return [
+            alarm_to_dict(row, active)
+            for row in _alarm_service(user, db).list(include_done=include_done)
+        ]
+
+    @app.post("/api/v1/alarms")
+    def create_alarm_route(
+        req: AlarmCreateRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "manage alarms")
+        service = _alarm_service(user, db)
+        active = get_active_persona(db, user.id)
+        if req.text and (req.text or "").strip():
+            # Voice form: parse first — an incomplete request is
+            # answered with its clarification question and NOTHING is
+            # saved (v3 §9: ask for the missing detail first).
+            alarm, parsed = service.create_from_text(
+                req.text, persona=active
+            )
+            if alarm is None:
+                return JSONResponse(
+                    status_code=status.HTTP_200_OK,
+                    content={
+                        "status": "needs_clarification",
+                        "missing": parsed.missing,
+                        "question": parsed.question,
+                    },
+                )
+            write_audit_log(
+                db,
+                "alarm.created",
+                user_id=user.id,
+                detail=(
+                    f"Alarm set by voice for {alarm.fire_at.isoformat()} "
+                    f"({alarm.purpose})."
+                ),
+                ip_address=_client_ip(request),
+            )
+            return JSONResponse(
+                status_code=status.HTTP_201_CREATED,
+                content={"status": "created", "alarm": alarm_to_dict(alarm, active)},
+            )
+        if req.fire_at and (req.purpose or "").strip():
+            # Manual form: an explicit ISO fire time + purpose.
+            try:
+                fire_at = datetime.fromisoformat(req.fire_at.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"'fire_at' must be ISO-8601: {exc}",
+                ) from exc
+            if fire_at.tzinfo is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="'fire_at' must include a timezone.",
+                )
+            persona = (req.persona or "").strip().lower()
+            if persona not in ("unique", "unica", ""):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="persona must be 'unique', 'unica' or empty.",
+                )
+            try:
+                alarm = service.create(
+                    fire_at, req.purpose.strip(), persona=persona, source="manual"
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+                ) from exc
+            write_audit_log(
+                db,
+                "alarm.created",
+                user_id=user.id,
+                detail=(
+                    f"Alarm set manually for {alarm.fire_at.isoformat()} "
+                    f"({alarm.purpose})."
+                ),
+                ip_address=_client_ip(request),
+            )
+            return JSONResponse(
+                status_code=status.HTTP_201_CREATED,
+                content={"status": "created", "alarm": alarm_to_dict(alarm, active)},
+            )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Provide 'text' (a voice alarm request) or 'fire_at' + "
+                "'purpose'."
+            ),
+        )
+
+    @app.get("/api/v1/alarms/due")
+    def due_alarms_route(
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        # Read-only: lists due alarms WITHOUT firing them. Firing is
+        # POST /api/v1/alarms/check (idempotent — a fired alarm is
+        # never returned again).
+        active = get_active_persona(db, user.id)
+        return [
+            alarm_to_dict(row, active)
+            for row in _alarm_service(user, db).due()
+        ]
+
+    @app.post("/api/v1/alarms/check")
+    def check_alarms_route(
+        request: Request,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        """Fire every due alarm (mark fired, return with wake message).
+
+        The PWA polls this while the app is open — the honest limit is
+        that a closed app polls nothing, so an alarm fires only while
+        the laptop is on and the app is open.
+        """
+        active = get_active_persona(db, user.id)
+        fired = _alarm_service(user, db).check_and_fire()
+        for row in fired:
+            write_audit_log(
+                db,
+                "alarm.fired",
+                user_id=user.id,
+                detail=f"Alarm fired for {row.fire_at.isoformat()} ({row.purpose}).",
+                ip_address=_client_ip(request),
+            )
+        return {"fired": [alarm_to_dict(row, active) for row in fired]}
+
+    @app.get("/api/v1/alarms/{alarm_id}")
+    def get_alarm_route(
+        alarm_id: int,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        row = _alarm_service(user, db).get(alarm_id)
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No alarm {alarm_id}.",
+            )
+        return alarm_to_dict(row, get_active_persona(db, user.id))
+
+    @app.delete("/api/v1/alarms/{alarm_id}")
+    def cancel_alarm_route(
+        alarm_id: int,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "manage alarms")
+        service = _alarm_service(user, db)
+        row = service.get(alarm_id)
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No alarm {alarm_id}.",
+            )
+        if service.cancel(alarm_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Alarm {alarm_id} is {row.status} and cannot be cancelled.",
+            )
+        write_audit_log(
+            db,
+            "alarm.cancelled",
+            user_id=user.id,
+            detail=f"Alarm {alarm_id} cancelled ({row.purpose}).",
+            ip_address=_client_ip(request),
+        )
+        return {"status": "cancelled", "alarm": alarm_to_dict(row, get_active_persona(db, user.id))}
+
+    @app.post("/api/v1/alarms/{alarm_id}/dismiss")
+    def dismiss_alarm_route(
+        alarm_id: int,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _reject_agent_context(request, db, user, "manage alarms")
+        service = _alarm_service(user, db)
+        row = service.get(alarm_id)
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No alarm {alarm_id}.",
+            )
+        if service.dismiss(alarm_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Alarm {alarm_id} is {row.status} and cannot be dismissed.",
+            )
+        write_audit_log(
+            db,
+            "alarm.dismissed",
+            user_id=user.id,
+            detail=f"Alarm {alarm_id} dismissed ({row.purpose}).",
+            ip_address=_client_ip(request),
+        )
+        return {"status": "dismissed", "alarm": alarm_to_dict(row, get_active_persona(db, user.id))}
 
     # --- Integrations (Phase 12, plan §11) ---------------------------
     # Owner-only. Statuses are honest by construction: the service
