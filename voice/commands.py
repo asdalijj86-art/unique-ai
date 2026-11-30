@@ -10,10 +10,9 @@ Commands (Urdu + English, both assistants):
 
 - ``open_studio`` — "ڈاکومنٹ اسٹوڈیو کھولو" / "open the document
   studio". Targets: document, media, islamic, game, study, map,
-  agents, alarms, voice (voice settings), security. Studios and Study
-  Studio are Phase 8 — the router still returns the action (the PWA
-  shows the honest "comes in Phase 8" note instead of faking a
-  screen); map/agents/alarms/voice/security open their real panels now.
+  agents, alarms, voice (voice settings), security. All of them are
+  LIVE from Phase 8 (v3 §12/§13/§11): ``open_studio_event`` returns
+  ``available: True`` and the PWA opens the real screen.
 - ``set_alarm`` — "الارم لگا دو، صبح سات بجے، کام کے لیے" (delegates
   to ``voice/alarm.py``; an incomplete request is answered with the
   clarification question, and nothing is saved).
@@ -49,7 +48,7 @@ from voice.normalize import (
     persona_for_name_token,
 )
 
-# Studio / panel targets the PWA knows (studios are Phase 8 screens).
+# Studio / panel targets the PWA knows (all live from Phase 8).
 _STUDIO_TARGETS = {
     "document": ("document", "ڈاکومنٹ اسٹوڈیو", "Document Studio"),
     "media": ("media", "میڈیا اسٹوڈیو", "Media Studio"),
@@ -248,3 +247,23 @@ def parse_voice_command(text: str) -> VoiceCommand | None:
                 )
 
     return None
+
+
+# -- open_studio event (Master Plan 2 v3, Phase 8) -----------------------
+# The WS voice handler in backend/main.py answers an open_studio
+# command through this pure function so the flip is unit-testable.
+# Phase 8: EVERY target is live (document/media/islamic/game/study
+# are real Phase 8 screens; map/agents/alarms/voice/security were
+# already live) — ``available`` is True for all of them and the PWA
+# opens the real screen. There is no "arrives in Phase 8" path left.
+
+def open_studio_event(command: VoiceCommand) -> dict:
+    """``{"reply": ..., "event": {...}}`` for an open_studio command."""
+    return {
+        "reply": f"Opening {command.detail}.",
+        "event": {
+            "action": "open_studio",
+            "target": command.target,
+            "available": True,
+        },
+    }

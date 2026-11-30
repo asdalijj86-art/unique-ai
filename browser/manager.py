@@ -159,6 +159,22 @@ class WorkspaceValidationError(WorkspaceError):
     """The caller's input is invalid (bad URL, empty query…)."""
 
 
+# Master Plan 2 v3, Phase 8 (§14, T-35): the Side Browser runs in a
+# dedicated "user" workspace — its own persistent Chromium profile,
+# isolated from all seven agents (T-16: no agent can use the user's
+# session, and the user workspace never shares cookies with an agent).
+# ``list_workspaces`` still returns exactly the seven agents; the user
+# workspace is addressed only through the side-browser surface.
+USER_WORKSPACE_NAME = "USER"
+
+
+def normalize_workspace_name(name: str | None) -> str:
+    """An agent name, or ``USER`` for the side browser's own workspace."""
+    if isinstance(name, str) and name.strip().upper() == USER_WORKSPACE_NAME:
+        return USER_WORKSPACE_NAME
+    return normalize_agent_name(name)
+
+
 def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -234,6 +250,9 @@ class WorkspaceManager:
         self._states: dict[str, dict] = {
             name: self._fresh_state(name) for name in AGENT_NAMES
         }
+        # Phase 8 (§14): the USER side-browser workspace has a state row
+        # too (same shape) — its own profile, isolated from the agents.
+        self._states[USER_WORKSPACE_NAME] = self._fresh_state(USER_WORKSPACE_NAME)
         # Playwright objects — touched ONLY on the browser thread.
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="workspace-browser"
@@ -305,11 +324,11 @@ class WorkspaceManager:
 
     def status(self, agent: str) -> dict:
         """Status of one workspace. Never launches a browser."""
-        return self.to_dict(self._state_copy(normalize_agent_name(agent)))
+        return self.to_dict(self._state_copy(normalize_workspace_name(agent)))
 
     def navigate(self, agent: str, url: str, task: str | None = None) -> dict:
         """Load ``url`` in the agent's own workspace (real page load)."""
-        agent = normalize_agent_name(agent)
+        agent = normalize_workspace_name(agent)
         url = (url or "").strip()
         if not url:
             raise WorkspaceValidationError("URL must not be empty.")
@@ -341,7 +360,7 @@ class WorkspaceManager:
         ``status == "challenge_detected"`` and empty results when every
         engine served a bot-block page. Never fabricates results.
         """
-        agent = normalize_agent_name(agent)
+        agent = normalize_workspace_name(agent)
         query = (query or "").strip()
         if not query:
             raise WorkspaceValidationError("Search query must not be empty.")
@@ -365,7 +384,7 @@ class WorkspaceManager:
 
         Opens the workspace (on a blank page) when it was never opened.
         """
-        agent = normalize_agent_name(agent)
+        agent = normalize_workspace_name(agent)
         try:
             return self._submit(self._do_screenshot, agent, timeout=90)
         except WorkspaceError:
@@ -376,7 +395,7 @@ class WorkspaceManager:
     def close(self, agent: str) -> dict:
         """Close the agent's browser context. The profile directory is
         kept on disk, so the next open resumes the same profile."""
-        agent = normalize_agent_name(agent)
+        agent = normalize_workspace_name(agent)
         try:
             return self._submit(self._do_close, agent, timeout=60)
         except WorkspaceError:
@@ -393,7 +412,7 @@ class WorkspaceManager:
     def read_page(self, agent: str) -> dict:
         """Visible text of the agent's current page (capped), + URL and
         title. Opens the workspace (blank page) when never opened."""
-        agent = normalize_agent_name(agent)
+        agent = normalize_workspace_name(agent)
         try:
             return self._submit(self._do_read_page, agent, timeout=90)
         except WorkspaceError:
@@ -417,7 +436,7 @@ class WorkspaceManager:
         ``confirm=True`` is a 400 at the API layer / a validation
         error here, never a silent submit.
         """
-        agent = normalize_agent_name(agent)
+        agent = normalize_workspace_name(agent)
         if not isinstance(fields, list) or not fields:
             raise WorkspaceValidationError(
                 "fields must be a non-empty list of {selector, value}."
@@ -459,7 +478,7 @@ class WorkspaceManager:
     ) -> dict:
         """Download ``url`` through the agent's browser into
         ``<base_dir>/<agent>/downloads/``. Returns name/size/bytes."""
-        agent = normalize_agent_name(agent)
+        agent = normalize_workspace_name(agent)
         url = (url or "").strip()
         if not url:
             raise WorkspaceValidationError("URL must not be empty.")
@@ -483,7 +502,7 @@ class WorkspaceManager:
         """Attach a file the owner already uploaded into the agent's
         ``uploads/`` dir to a ``<input type=file>`` on the current
         page. The file must already exist there; otherwise an error."""
-        agent = normalize_agent_name(agent)
+        agent = normalize_workspace_name(agent)
         selector = (selector or "").strip()
         if not selector:
             raise WorkspaceValidationError("selector must not be empty.")
@@ -507,7 +526,7 @@ class WorkspaceManager:
         """Record an already-saved upload in the agent's state (called
         by the API layer after it writes the file). The file must
         exist in the agent's ``uploads/`` dir."""
-        agent = normalize_agent_name(agent)
+        agent = normalize_workspace_name(agent)
         name = _safe_filename(filename)
         path = self.base_dir / agent / "uploads" / name
         if not path.is_file():
@@ -534,7 +553,7 @@ class WorkspaceManager:
         returns the step index + error — later steps are NOT run.
         Returns per-step outcomes.
         """
-        agent = normalize_agent_name(agent)
+        agent = normalize_workspace_name(agent)
         if not isinstance(steps, list) or not steps:
             raise WorkspaceValidationError(
                 "steps must be a non-empty list."
@@ -660,7 +679,7 @@ class WorkspaceManager:
         summary into the target agent's state as ``shared_results``
         (bounded to the last 5, with from_agent + timestamp). The
         source keeps its own results. Unknown target → error."""
-        source = normalize_agent_name(agent)
+        source = normalize_workspace_name(agent)
         target = normalize_agent_name(to_agent)
         if source == target:
             raise WorkspaceValidationError(

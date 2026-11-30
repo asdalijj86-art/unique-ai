@@ -173,6 +173,15 @@ task engine, the Phase 8 workspaces, Phase 13 permissions/lock):
   them again).
 All existing ``/api/...`` routes keep working unchanged — the v1
 surface is additive, never a breaking rename.
+Master Plan 2 v3, Phase 8 (Study Studio, four studios, map, Side
+Browser, v3 §11/§12/§13/§14) adds the versioned studio surface under
+``/api/v1/studios/*``, ``/api/v1/study/*``, ``/api/v1/map/*`` and
+``/api/v1/side-browser/*`` — real files on disk per user (no new DB
+table), Quran/hadith from their live sources with authentic citations,
+the no-lie Study Studio (answers only from verified source text), the
+verified major-cities layer + straight-line routes, and the user's own
+isolated Side Browser workspace. The voice ``open_studio`` command is
+live for every target from Phase 8.
 """
 
 from __future__ import annotations
@@ -302,11 +311,22 @@ from security.webauthn import (
     verify_registration,
 )
 from browser.manager import (
+    USER_WORKSPACE_NAME,
     WorkspaceError,
     WorkspaceManager,
     WorkspaceValidationError,
     _safe_filename,
 )
+from studios import documents as studio_documents
+from studios import games as studio_games
+from studios import islamic as studio_islamic
+from studios import library as studio_library
+from studios import media as studio_media
+from studios import side_browser as studio_side_browser
+from studios import study as studio_study
+from studios.common import StudioError, StudioNotFound, StudioUnavailable
+from voice.commands import open_studio_event, parse_voice_command
+from world_map import tools as map_tools
 from cloud.providers import free_tier_summary, provider_statuses
 from cloud.wake import describe_sleep_behaviour, measure_wake
 from database.migrations import SCHEMA_VERSION, get_schema_version
@@ -332,7 +352,6 @@ from security.account_deletion import (
 )
 from security.devices import list_devices, list_sessions, revoke_device, revoke_session
 from voice.alarm import AlarmService, alarm_to_dict
-from voice.commands import parse_voice_command
 from voice.errors import TTSError, VoiceProviderUnavailable
 from voice.offline import describe_offline
 from voice.service import VoiceService
@@ -858,6 +877,92 @@ class WorkspaceShareResponse(BaseModel):
     from_agent: str
     note: str
     shared_results_count: int
+
+
+# --- Master Plan 2 v3, Phase 8: studios + Study Studio + map + Side
+# Browser request bodies (v3 §11/§12/§13/§14) -------------------------
+
+class DocumentCreateRequest(BaseModel):
+    kind: str = Field(default="cv", max_length=16)
+    title: str = Field(..., max_length=200)
+    template_id: str | None = Field(default=None, max_length=64)
+    fields: dict = Field(default_factory=dict)
+    chapters: list[dict] = Field(default_factory=list)
+    study_context: dict | None = None
+    source: dict | None = None
+
+
+class DocumentUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+    fields: dict | None = None
+    chapters: list[dict] | None = None
+
+
+class GameCreateRequest(BaseModel):
+    idea: str = Field(..., max_length=2000)
+    mode: str | None = Field(default=None, max_length=16)
+    difficulty: str = Field(default="Normal", max_length=16)
+    title: str | None = Field(default=None, max_length=80)
+
+
+class MediaResizeRequest(BaseModel):
+    width: int = Field(default=640)
+    height: int = Field(default=360)
+
+
+class StudyAskRequest(BaseModel):
+    question: str = Field(..., max_length=2000)
+    level_id: str | None = Field(default=None, max_length=16)
+    class_num: int | None = None
+    subject_id: str | None = Field(default=None, max_length=32)
+    source_text: str | None = Field(default=None, max_length=50000)
+    book_id: str | None = Field(default=None, max_length=128)
+
+
+class StudyRevisionPlanRequest(BaseModel):
+    exam_month: int = Field(...)
+    exam_day: int = Field(...)
+    topics: list[str] = Field(default_factory=list)
+
+
+class StudyPracticeRequest(BaseModel):
+    source_text: str = Field(..., max_length=50000)
+    count: int = Field(default=5)
+
+
+class StudyExamRequest(BaseModel):
+    label: str = Field(..., max_length=200)
+    month: int = Field(...)
+    day: int = Field(...)
+    subject: str | None = Field(default=None, max_length=32)
+
+
+class LibraryAskRequest(BaseModel):
+    question: str = Field(..., max_length=2000)
+    book_id: str | None = Field(default=None, max_length=128)
+    class_label: str | None = Field(default=None, max_length=16)
+    subject: str | None = Field(default=None, max_length=64)
+
+
+class AssignmentCreateRequest(BaseModel):
+    title: str = Field(..., max_length=200)
+    level_id: str | None = Field(default=None, max_length=16)
+    class_num: int | None = None
+    subject_id: str | None = Field(default=None, max_length=32)
+    topic: str | None = Field(default=None, max_length=200)
+    student_name: str | None = Field(default=None, max_length=128)
+    roll: str | None = Field(default=None, max_length=64)
+    source: dict | None = None
+
+
+class MapRouteRequest(BaseModel):
+    from_place: dict = Field(...)
+    to_place: dict = Field(...)
+
+
+class SideBrowserShareRequest(BaseModel):
+    to_agent: str = Field(default="")
+    note: str | None = Field(default=None, max_length=500)
 
 
 class TaskProgressResponse(BaseModel):
@@ -3276,6 +3381,932 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return {"closed": open_before, "count": len(open_before)}
 
+    # --- Master Plan 2 v3, Phase 8: four studios + Study Studio + map
+    # + Side Browser (v3 §11/§12/§13/§14, T-17/T-18/T-19/T-35) --------
+    # All routes are owner-only (reads _current_owner, mutations
+    # _mutating_owner → 423 under the Master Lock). Studio files live
+    # on disk per user (studios/common.py) — NO new DB table. Live
+    # sources (Quran, hadith, geocoder, Wikipedia) are fetched for
+    # real; an unreachable source is a 502, never a fake answer.
+    # The open_studio voice command is flipped live in the WS handler
+    # above (voice.commands.open_studio_event).
+
+    def _studio_error_to_http(exc: Exception) -> HTTPException:
+        if isinstance(exc, StudioNotFound):
+            return HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+            )
+        if isinstance(exc, StudioUnavailable):
+            return HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            )
+        if isinstance(exc, StudioError):
+            return HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            )
+        if isinstance(exc, (ValueError,)):
+            return HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            )
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+        )
+
+    @app.get("/api/v1/studios")
+    def list_v1_studios_route(user: User = Depends(_current_owner)):
+        return {
+            "studios": [
+                {
+                    "id": "document",
+                    "name": "Document Studio",
+                    "available": True,
+                    "note": "CV (16 templates) + assignment (6 templates) documents, stored as real files.",
+                },
+                {
+                    "id": "media",
+                    "name": "Media Studio",
+                    "available": True,
+                    "note": "Media upload + ffprobe metadata + ffmpeg thumbnail/resize where the tools exist.",
+                    "capabilities": studio_media.capabilities(),
+                },
+                {
+                    "id": "islamic",
+                    "name": "Islamic Studio",
+                    "available": True,
+                    "note": "Quran + hadith with authentic citations from the live sources; unverified claims are flagged.",
+                },
+                {
+                    "id": "game",
+                    "name": "Game Studio",
+                    "available": True,
+                    "note": "Game idea → project → a real standalone playable HTML game + ZIP.",
+                },
+            ],
+            "study": {
+                "id": "study",
+                "name": "Study Studio",
+                "available": True,
+                "note": "Class + subject study, revision plans, practice from source text only, exam tracking, PCTB library. No-lie rule: answers come only from verified source text.",
+            },
+        }
+
+    # -- Document Studio ----------------------------------------------
+    @app.get("/api/v1/studios/document/templates")
+    def document_templates_route(user: User = Depends(_current_owner)):
+        return {
+            "templates": studio_documents.TEMPLATES,
+            "cv_count": len(studio_documents.CV_TEMPLATES),
+            "assignment_count": len(studio_documents.ASG_TEMPLATES),
+        }
+
+    @app.post("/api/v1/studios/document", status_code=201)
+    def document_create_route(
+        req: DocumentCreateRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            doc = studio_documents.create_document(
+                settings,
+                user.id,
+                kind=req.kind,
+                title=req.title,
+                template_id=req.template_id,
+                fields=req.fields,
+                chapters=req.chapters,
+                study_context=req.study_context,
+                source=req.source,
+            )
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+        write_audit_log(
+            db, "studio.document.create", user_id=user.id,
+            detail=f"Document Studio: created {req.kind} '{req.title}'.",
+            ip_address=_client_ip(request),
+        )
+        return doc
+
+    @app.get("/api/v1/studios/document")
+    def document_list_route(user: User = Depends(_current_owner)):
+        return {"documents": studio_documents.list_documents(settings, user.id)}
+
+    @app.get("/api/v1/studios/document/{doc_id}")
+    def document_get_route(doc_id: str, user: User = Depends(_current_owner)):
+        try:
+            return studio_documents.get_document(settings, user.id, doc_id)
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+
+    @app.patch("/api/v1/studios/document/{doc_id}")
+    def document_update_route(
+        doc_id: str,
+        req: DocumentUpdateRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            doc = studio_documents.update_document(
+                settings, user.id, doc_id,
+                title=req.title, fields=req.fields, chapters=req.chapters,
+            )
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+        write_audit_log(
+            db, "studio.document.update", user_id=user.id,
+            detail=f"Document Studio: updated document {doc_id}.",
+            ip_address=_client_ip(request),
+        )
+        return doc
+
+    @app.delete("/api/v1/studios/document/{doc_id}")
+    def document_delete_route(
+        doc_id: str,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            studio_documents.delete_document(settings, user.id, doc_id)
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+        write_audit_log(
+            db, "studio.document.delete", user_id=user.id,
+            detail=f"Document Studio: deleted document {doc_id}.",
+            ip_address=_client_ip(request),
+        )
+        return {"deleted": doc_id}
+
+    @app.get("/api/v1/studios/document/{doc_id}/download")
+    def document_download_route(doc_id: str, user: User = Depends(_current_owner)):
+        try:
+            path = studio_documents.document_html_path(settings, user.id, doc_id)
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+        return FileResponse(path, media_type="text/html", filename=f"{doc_id}.html")
+
+    @app.get("/api/v1/studios/document/{doc_id}/pdf")
+    def document_pdf_route(doc_id: str, user: User = Depends(_current_owner)):
+        """Real PDF export (v3 §12): the stored HTML rendered through
+        Chromium print-to-PDF. A read/export, so it works under the
+        Master Lock like the HTML download; a Chromium failure is an
+        honest 502, never a fake file."""
+        try:
+            path = studio_documents.document_html_path(settings, user.id, doc_id)
+            pdf = studio_documents.render_pdf(
+                path.read_text(encoding="utf-8")
+            )
+        except (StudioError, StudioNotFound, StudioUnavailable) as exc:
+            raise _studio_error_to_http(exc) from exc
+        return Response(
+            content=pdf,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{doc_id}.pdf"'
+            },
+        )
+
+    # -- Media Studio ---------------------------------------------------
+    @app.get("/api/v1/studios/media/capabilities")
+    def media_capabilities_route(user: User = Depends(_current_owner)):
+        return studio_media.capabilities()
+
+    @app.post("/api/v1/studios/media/upload", status_code=201)
+    async def media_upload_route(
+        request: Request,
+        file: UploadFile = File(...),
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            name = _safe_filename(file.filename)
+        except WorkspaceValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        data = bytearray()
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > 10 * 1024 * 1024:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Upload is too large: maximum 10 MB.",
+                )
+        try:
+            meta = studio_media.store_upload(settings, user.id, name, bytes(data))
+        except StudioError as exc:
+            raise _studio_error_to_http(exc) from exc
+        write_audit_log(
+            db, "studio.media.upload", user_id=user.id,
+            detail=f"Media Studio: uploaded {name} ({len(data)} bytes).",
+            ip_address=_client_ip(request),
+        )
+        return meta
+
+    @app.get("/api/v1/studios/media")
+    def media_list_route(user: User = Depends(_current_owner)):
+        return {"media": studio_media.list_media(settings, user.id)}
+
+    @app.get("/api/v1/studios/media/{media_id}")
+    def media_get_route(media_id: str, user: User = Depends(_current_owner)):
+        try:
+            return studio_media.get_media(settings, user.id, media_id)
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+
+    @app.get("/api/v1/studios/media/{media_id}/file")
+    def media_file_route(media_id: str, user: User = Depends(_current_owner)):
+        try:
+            path = studio_media.media_file_path(settings, user.id, media_id)
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+        return FileResponse(path)
+
+    @app.get("/api/v1/studios/media/{media_id}/thumbnail")
+    def media_thumbnail_route(
+        media_id: str,
+        width: int = 320,
+        user: User = Depends(_current_owner),
+    ):
+        try:
+            thumb = studio_media.make_thumbnail(settings, user.id, media_id, width=width)
+        except (StudioError, StudioNotFound, StudioUnavailable) as exc:
+            raise _studio_error_to_http(exc) from exc
+        return FileResponse(thumb, media_type="image/jpeg")
+
+    @app.post("/api/v1/studios/media/{media_id}/resize")
+    def media_resize_route(
+        media_id: str,
+        req: MediaResizeRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            out = studio_media.resize_image(
+                settings, user.id, media_id, width=req.width, height=req.height
+            )
+        except (StudioError, StudioNotFound, StudioUnavailable) as exc:
+            raise _studio_error_to_http(exc) from exc
+        write_audit_log(
+            db, "studio.media.resize", user_id=user.id,
+            detail=f"Media Studio: resized {media_id} to {req.width}x{req.height}.",
+            ip_address=_client_ip(request),
+        )
+        return out
+
+    @app.delete("/api/v1/studios/media/{media_id}")
+    def media_delete_route(
+        media_id: str,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            studio_media.delete_media(settings, user.id, media_id)
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+        write_audit_log(
+            db, "studio.media.delete", user_id=user.id,
+            detail=f"Media Studio: deleted media {media_id}.",
+            ip_address=_client_ip(request),
+        )
+        return {"deleted": media_id}
+
+    # -- Islamic Studio -------------------------------------------------
+    @app.get("/api/v1/studios/islamic/qaris")
+    def islamic_qaris_route(user: User = Depends(_current_owner)):
+        return {"qaris": studio_islamic.QARIS}
+
+    @app.get("/api/v1/studios/islamic/hadith-editions")
+    def islamic_hadith_editions_route(user: User = Depends(_current_owner)):
+        return {"editions": studio_islamic.HADITH_EDITIONS}
+
+    @app.get("/api/v1/studios/islamic/duas")
+    def islamic_duas_route(user: User = Depends(_current_owner)):
+        return {"duas": studio_islamic.list_duas()}
+
+    @app.get("/api/v1/studios/islamic/scholars")
+    def islamic_scholars_route(user: User = Depends(_current_owner)):
+        return {"scholars": studio_islamic.SCHOLARS}
+
+    @app.get("/api/v1/studios/islamic/categories")
+    def islamic_categories_route(user: User = Depends(_current_owner)):
+        return {
+            "categories": studio_islamic.CATEGORIES,
+            "note": "General guidance — not a cited source, not a fatwa.",
+        }
+
+    @app.get("/api/v1/studios/islamic/quran/ayah")
+    def islamic_ayah_route(
+        surah: int,
+        ayah: int,
+        user: User = Depends(_current_owner),
+    ):
+        try:
+            return studio_islamic.fetch_ayah(surah, ayah)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        except studio_islamic.IslamicSourceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+
+    @app.get("/api/v1/studios/islamic/quran/surah/{surah}")
+    def islamic_surah_route(surah: int, user: User = Depends(_current_owner)):
+        try:
+            return studio_islamic.fetch_surah(surah)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        except studio_islamic.IslamicSourceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+
+    @app.get("/api/v1/studios/islamic/quran/search")
+    def islamic_quran_search_route(q: str, user: User = Depends(_current_owner)):
+        try:
+            return studio_islamic.search_quran(q)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        except studio_islamic.IslamicSourceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+
+    @app.get("/api/v1/studios/islamic/hadith/{edition}/{number}")
+    def islamic_hadith_route(
+        edition: str, number: int, user: User = Depends(_current_owner)
+    ):
+        try:
+            return studio_islamic.fetch_hadith(edition, number)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        except studio_islamic.IslamicSourceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+
+    @app.post("/api/v1/studios/islamic/qa")
+    def islamic_qa_route(
+        req: StudyAskRequest,
+        user: User = Depends(_mutating_owner),
+    ):
+        # General guidance only — labelled as such, never a cited ruling.
+        try:
+            return studio_islamic.qa_guidance(req.question)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+
+    # -- Game Studio ----------------------------------------------------
+    @app.get("/api/v1/studios/game/modes")
+    def game_modes_route(user: User = Depends(_current_owner)):
+        return {"modes": studio_games.MODES, "difficulties": studio_games.DIFFICULTIES}
+
+    @app.post("/api/v1/studios/game", status_code=201)
+    def game_create_route(
+        req: GameCreateRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            project = studio_games.create_game(
+                settings, user.id, idea=req.idea, mode=req.mode,
+                difficulty=req.difficulty, title=req.title,
+            )
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+        write_audit_log(
+            db, "studio.game.create", user_id=user.id,
+            detail=f"Game Studio: created '{project['title']}' ({project['mode']}).",
+            ip_address=_client_ip(request),
+        )
+        return project
+
+    @app.get("/api/v1/studios/game")
+    def game_list_route(user: User = Depends(_current_owner)):
+        return {"games": studio_games.list_games(settings, user.id)}
+
+    @app.get("/api/v1/studios/game/{game_id}")
+    def game_get_route(game_id: str, user: User = Depends(_current_owner)):
+        try:
+            return studio_games.get_game(settings, user.id, game_id)
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+
+    @app.get("/api/v1/studios/game/{game_id}/play")
+    def game_play_route(game_id: str, user: User = Depends(_current_owner)):
+        try:
+            path = studio_games.game_file_path(settings, user.id, game_id, "game.html")
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+        return FileResponse(path, media_type="text/html")
+
+    @app.get("/api/v1/studios/game/{game_id}/download")
+    def game_download_route(game_id: str, user: User = Depends(_current_owner)):
+        try:
+            path = studio_games.game_file_path(settings, user.id, game_id, "game.zip")
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+        return FileResponse(
+            path, media_type="application/zip", filename=f"{game_id}.zip"
+        )
+
+    @app.delete("/api/v1/studios/game/{game_id}")
+    def game_delete_route(
+        game_id: str,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            studio_games.delete_game(settings, user.id, game_id)
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+        write_audit_log(
+            db, "studio.game.delete", user_id=user.id,
+            detail=f"Game Studio: deleted game {game_id}.",
+            ip_address=_client_ip(request),
+        )
+        return {"deleted": game_id}
+
+    # -- Study Studio ---------------------------------------------------
+    @app.get("/api/v1/study/levels")
+    def study_levels_route(user: User = Depends(_current_owner)):
+        return {"levels": studio_study.STUDY_LEVELS}
+
+    @app.get("/api/v1/study/subjects")
+    def study_subjects_route(user: User = Depends(_current_owner)):
+        return {"subjects": studio_study.STUDY_SUBJECTS}
+
+    @app.post("/api/v1/study/ask")
+    def study_ask_route(
+        req: StudyAskRequest,
+        user: User = Depends(_mutating_owner),
+    ):
+        # NO-LIE RULE: an answer comes only from a verified source text.
+        if not (req.question or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="question must not be empty.",
+            )
+        try:
+            ctx = studio_study.validate_context(
+                level_id=req.level_id,
+                class_num=req.class_num,
+                subject_id=req.subject_id,
+            )
+        except StudioError as exc:
+            raise _studio_error_to_http(exc) from exc
+        source_lines: list[str] = []
+        citation = ""
+        if req.source_text and req.source_text.strip():
+            source_lines = studio_study.split_source_lines(req.source_text)
+            citation = "from your pasted text"
+        elif req.book_id:
+            book = studio_library.book_by_id(req.book_id)
+            if book is None:
+                return {
+                    "answered": False,
+                    "reason": "no_source_text",
+                    "message": "No source text available for this book yet — the book's pages have not been seeded from a real PCTB PDF.",
+                    "book_id": req.book_id,
+                    "context": ctx,
+                }
+            for page in book.get("pages", []):
+                text = str(page.get("text", "")).strip()
+                if text:
+                    source_lines.append(text)
+            citation = f"{book.get('title', book['id'])} (seeded PCTB text)"
+        if not source_lines:
+            result: dict = {
+                "answered": False,
+                "reason": "no_source_text",
+                "message": "No source text is available for this question yet — no answer was invented.",
+                "context": ctx,
+            }
+            guidance = studio_library.general_guidance(req.question)
+            if guidance is not None:
+                result["general_guidance"] = guidance
+            return result
+        try:
+            result = studio_study.answer_from_source(
+                req.question, source_lines, citation
+            )
+        except StudioError as exc:
+            raise _studio_error_to_http(exc) from exc
+        result["context"] = ctx
+        if not result.get("answered"):
+            guidance = studio_library.general_guidance(req.question)
+            if guidance is not None:
+                result["general_guidance"] = guidance
+        return result
+
+    @app.post("/api/v1/study/revision-plan")
+    def study_revision_plan_route(
+        req: StudyRevisionPlanRequest,
+        user: User = Depends(_mutating_owner),
+    ):
+        try:
+            return studio_study.revision_plan(
+                req.exam_month, req.exam_day, req.topics
+            )
+        except StudioError as exc:
+            raise _studio_error_to_http(exc) from exc
+
+    @app.post("/api/v1/study/practice")
+    def study_practice_route(
+        req: StudyPracticeRequest,
+        user: User = Depends(_mutating_owner),
+    ):
+        return studio_study.practice_from_source(req.source_text, count=req.count)
+
+    @app.get("/api/v1/study/exams")
+    def study_exams_list_route(user: User = Depends(_current_owner)):
+        return {"exams": studio_study.list_exams(settings, user.id)}
+
+    @app.post("/api/v1/study/exams", status_code=201)
+    def study_exams_create_route(
+        req: StudyExamRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            exam = studio_study.add_exam(
+                settings, user.id, label=req.label,
+                month=req.month, day=req.day, subject=req.subject,
+            )
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+        write_audit_log(
+            db, "study.exam.create", user_id=user.id,
+            detail=f"Study Studio: saved exam '{req.label}'.",
+            ip_address=_client_ip(request),
+        )
+        return exam
+
+    @app.delete("/api/v1/study/exams/{exam_id}")
+    def study_exams_delete_route(
+        exam_id: str,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            studio_study.delete_exam(settings, user.id, exam_id)
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+        write_audit_log(
+            db, "study.exam.delete", user_id=user.id,
+            detail=f"Study Studio: deleted exam {exam_id}.",
+            ip_address=_client_ip(request),
+        )
+        return {"deleted": exam_id}
+
+    @app.post("/api/v1/study/assignment", status_code=201)
+    def study_assignment_route(
+        req: AssignmentCreateRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        # Video link / pasted text → assignment (standing rule): pasted
+        # text copied exactly, only name + ID swapped; a video link is
+        # used as given, never claimed watched.
+        try:
+            ctx = studio_study.validate_context(
+                level_id=req.level_id,
+                class_num=req.class_num,
+                subject_id=req.subject_id,
+            )
+        except StudioError as exc:
+            raise _studio_error_to_http(exc) from exc
+        study_context = {
+            **ctx,
+            "topic": req.topic,
+            "student_name": req.student_name,
+            "roll": req.roll,
+        }
+        try:
+            doc = studio_documents.create_document(
+                settings,
+                user.id,
+                kind="assignment",
+                title=req.title,
+                fields={
+                    "student": req.student_name or "",
+                    "roll": req.roll or "",
+                    "title": req.topic or req.title,
+                    "subject": next(
+                        (
+                            s["urdu"]
+                            for s in studio_study.STUDY_SUBJECTS
+                            if s["id"] == req.subject_id
+                        ),
+                        "",
+                    ),
+                },
+                study_context=study_context,
+                source=req.source,
+            )
+        except (StudioError, StudioNotFound) as exc:
+            raise _studio_error_to_http(exc) from exc
+        write_audit_log(
+            db, "study.assignment.create", user_id=user.id,
+            detail=f"Study Studio: assignment '{req.title}' built from study context.",
+            ip_address=_client_ip(request),
+        )
+        return doc
+
+    # -- PCTB Library ---------------------------------------------------
+    @app.get("/api/v1/study/library/catalog")
+    def library_catalog_route(
+        class_label: str | None = None,
+        subject: str | None = None,
+        user: User = Depends(_current_owner),
+    ):
+        return {
+            "classes": studio_library.CLASSES,
+            "portal_url": studio_library.PCTB_PORTAL_URL,
+            "mirror_url": studio_library.MIRROR_BASE_URL,
+            "books": studio_library.catalog_books(class_label, subject),
+            "seeded_books": [
+                {"id": b.get("id"), "title": b.get("title")}
+                for b in studio_library.seeded_books()
+            ],
+            "note": (
+                "Books are NOT hosted or copied here — the portal link "
+                "opens the official free PDF. source_text_available is "
+                "true only for books seeded from a real fetched PDF."
+            ),
+        }
+
+    @app.get("/api/v1/study/library/books")
+    def library_books_route(
+        class_label: str | None = None,
+        subject: str | None = None,
+        user: User = Depends(_current_owner),
+    ):
+        return {"books": studio_library.catalog_books(class_label, subject)}
+
+    @app.post("/api/v1/study/library/ask")
+    def library_ask_route(
+        req: LibraryAskRequest,
+        user: User = Depends(_mutating_owner),
+    ):
+        if not (req.question or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="question must not be empty.",
+            )
+        if req.book_id is None and req.class_label is None and req.subject is None:
+            return {
+                "answered": False,
+                "reason": "no_source_text",
+                "message": "No source text available for this book yet — no PCTB book pages have been seeded from a real PDF.",
+                "book_id": None,
+            }
+        book_id = req.book_id
+        if book_id is None:
+            # Resolve class+subject to the catalog book id.
+            subject = req.subject or ""
+            book_id = f"pctb-{req.class_label}-{subject}"
+        try:
+            result = studio_library.ask_from_sources(req.question, book_id=book_id)
+        except StudioError as exc:
+            raise _studio_error_to_http(exc) from exc
+        if not result.get("answered"):
+            guidance = studio_library.general_guidance(req.question)
+            if guidance is not None:
+                result["general_guidance"] = guidance
+        return result
+
+    # -- Map (v3 §11) ---------------------------------------------------
+    @app.get("/api/v1/map/cities")
+    def map_cities_route(user: User = Depends(_current_owner)):
+        return {
+            "cities": map_tools.MAJOR_CITIES,
+            "source": "Coordinates verified live against Nominatim (OpenStreetMap) on 2026-11-30.",
+            "note": "The layer shows each city WITH its name — never dots alone.",
+        }
+
+    @app.post("/api/v1/map/route")
+    def map_route_route(
+        req: MapRouteRequest,
+        user: User = Depends(_mutating_owner),
+    ):
+        try:
+            return map_tools.route_between(req.from_place, req.to_place)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+
+    @app.get("/api/v1/map/geocode")
+    def map_geocode_route(
+        q: str,
+        user: User = Depends(_current_owner),
+    ):
+        # Backend fallback for the browser's direct Nominatim call.
+        # 1 req/s usage policy is enforced in world_map/tools.py.
+        try:
+            results = map_tools.geocode(q)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+        return {"query": q, "results": results, "source": "Nominatim / OpenStreetMap"}
+
+    # -- Side Browser (v3 §14) ------------------------------------------
+    @app.get("/api/v1/side-browser")
+    def side_browser_status_route(user: User = Depends(_current_owner)):
+        # Never launches a browser: the USER workspace status only.
+        state = workspace_manager.status(USER_WORKSPACE_NAME)
+        return {
+            "workspace": "USER",
+            "status": state["status"],
+            "current_url": state["current_url"],
+            "current_title": state["current_title"],
+            "isolated_from_agents": True,
+            "blocked_embed_hosts": list(studio_side_browser.BLOCKED_EMBED_HOSTS),
+            "note": (
+                "Your own browser panel — a dedicated workspace, "
+                "isolated from all seven agents. YouTube, Facebook, "
+                "Instagram, TikTok and the other listed hosts refuse "
+                "embedding and open in a new tab instead."
+            ),
+        }
+
+    @app.get("/api/v1/side-browser/wiki-search")
+    def side_browser_wiki_search_route(
+        q: str,
+        user: User = Depends(_current_owner),
+    ):
+        try:
+            results = studio_side_browser.search_wikipedia(q)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+        return {"query": q, "results": results, "source": "Wikipedia OpenSearch"}
+
+    @app.post("/api/v1/side-browser/navigate", response_model=WorkspaceResponse)
+    def side_browser_navigate_route(
+        req: WorkspaceNavigateRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        # The owner browsing directly — no agent permission is involved.
+        # Embed-forbidden hosts are reported honestly (the PWA shows
+        # the new-tab escape); the navigation itself still runs, so a
+        # screenshot/read of the block page is real, never faked.
+        try:
+            state = workspace_manager.navigate(USER_WORKSPACE_NAME, req.url)
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db, "side_browser.navigate", user_id=user.id,
+            detail=f"Side Browser: navigated to {req.url}.",
+            ip_address=_client_ip(request),
+        )
+        return _workspace_response(state)
+
+    @app.post("/api/v1/side-browser/search", response_model=WorkspaceSearchResponse)
+    def side_browser_search_route(
+        req: WorkspaceSearchRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        # Wikipedia search through the user's OWN workspace (real
+        # browser search, like the agent workspaces).
+        engine = (req.engine or "wikipedia").strip().lower()
+        if engine not in ("duckduckgo", "bing", "wikipedia"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="engine must be 'duckduckgo', 'bing' or 'wikipedia'.",
+            )
+        try:
+            outcome = workspace_manager.search(
+                USER_WORKSPACE_NAME, req.query, engine=engine
+            )
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db, "side_browser.search", user_id=user.id,
+            detail=f"Side Browser: searched for {req.query.strip()!r} ({engine}).",
+            ip_address=_client_ip(request),
+        )
+        state = workspace_manager.status(USER_WORKSPACE_NAME)
+        return WorkspaceSearchResponse(
+            agent=USER_WORKSPACE_NAME,
+            query=req.query.strip(),
+            engine=state["results_engine"],
+            status=state["status"],
+            task_status="done",
+            task_id=None,
+            results=[
+                WorkspaceSearchResult(**entry) for entry in state["results"]
+            ],
+            result_count=state["result_count"],
+            current_url=state["current_url"],
+            current_title=state["current_title"],
+        )
+
+    @app.post("/api/v1/side-browser/read", response_model=WorkspaceReadResponse)
+    def side_browser_read_route(
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            outcome = workspace_manager.read_page(USER_WORKSPACE_NAME)
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db, "side_browser.read", user_id=user.id,
+            detail=f"Side Browser: read page {outcome['url']}.",
+            ip_address=_client_ip(request),
+        )
+        return WorkspaceReadResponse(**outcome)
+
+    @app.get("/api/v1/side-browser/screenshot")
+    def side_browser_screenshot_route(user: User = Depends(_current_owner)):
+        try:
+            png = workspace_manager.screenshot(USER_WORKSPACE_NAME)
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        return Response(content=png, media_type="image/png")
+
+    @app.post("/api/v1/side-browser/share", response_model=WorkspaceShareResponse)
+    def side_browser_share_route(
+        req: SideBrowserShareRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        _agent_or_404(req.to_agent)
+        try:
+            outcome = workspace_manager.share_results(
+                USER_WORKSPACE_NAME, req.to_agent, note=req.note
+            )
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db, "side_browser.share", user_id=user.id,
+            detail=f"Side Browser shared results with {req.to_agent.upper()}.",
+            ip_address=_client_ip(request),
+        )
+        return WorkspaceShareResponse(
+            agent=outcome["agent"],
+            from_agent=outcome["from_agent"],
+            note=outcome["note"],
+            shared_results_count=outcome["shared_results_count"],
+        )
+
+    @app.post("/api/v1/side-browser/close", response_model=WorkspaceResponse)
+    def side_browser_close_route(
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        try:
+            state = workspace_manager.close(USER_WORKSPACE_NAME)
+        except WorkspaceError as exc:
+            raise _workspace_error_to_http(exc) from exc
+        write_audit_log(
+            db, "side_browser.close", user_id=user.id,
+            detail="Side Browser closed.",
+            ip_address=_client_ip(request),
+        )
+        return _workspace_response(state)
+
+
     # --- Master Plan 2 v3, Phase 5: seven agents + Central Agent Controller
     # (v3 §4/§5, supplement §1/§4/§5/§6) -------------------------------
     # Versioned surface over the REUSED Plan 1 machinery (agents/roster,
@@ -3940,23 +4971,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "event": {"action": "search", "query": command.target},
                 }
             if command.action == "open_studio":
-                # Studios + Study Studio are Phase 8 screens — the
-                # router still returns the action, and the PWA shows
-                # the honest "comes in Phase 8" note instead of
-                # faking a screen. Live panels open for real.
-                phase8 = command.target in ("document", "media", "islamic", "game", "study")
-                return {
-                    "reply": (
-                        f"{command.detail} arrives in Phase 8 — I will open it as soon as it is built."
-                        if phase8
-                        else f"Opening {command.detail}."
-                    ),
-                    "event": {
-                        "action": "open_studio",
-                        "target": command.target,
-                        "available": not phase8,
-                    },
-                }
+                # Master Plan 2 v3, Phase 8 (§12/§13/§11): every studio
+                # target is LIVE now — the PWA opens the real screen.
+                # (voice.commands.open_studio_event, unit-tested.)
+                return open_studio_event(command)
             return None
 
         async def _handle_command(spoken: str) -> dict | None:
