@@ -2,10 +2,10 @@
 
 Provider: **faster-whisper** — a local Whisper model running on CPU,
 free, no API key, no audio leaving the machine. The model is
-downloaded once from Hugging Face on first use (``base`` by default,
-~145 MB; override with ``UNIQUE_AI_WHISPER_MODEL`` — ``tiny`` is
-faster but measurably worse on Urdu, ``small`` is more accurate at
-the cost of download size and CPU time) and cached in the standard
+downloaded once from Hugging Face on first use (``small`` by default,
+~500 MB; override with ``UNIQUE_AI_WHISPER_MODEL`` — ``tiny`` is
+faster but measurably worse on Urdu, ``base`` is smaller and faster
+but measurably worse than ``small`` on short Urdu utterances) and cached in the standard
 Hugging Face cache directory.
 
 Honest limits, stated here and in ``documentation/voice.md``:
@@ -16,7 +16,10 @@ Honest limits, stated here and in ``documentation/voice.md``:
 - ``tiny`` is fast but its Urdu accuracy is limited; the round-trip
   verification in ``scripts/verify_voice.py`` measures the real
   accuracy on real synthesised Urdu clips and records it. The
-  default model is therefore ``base``.
+  default model is therefore ``small`` (switched from ``base``
+  2026-11-30: measured live 70–75% routing vs 30% for ``base``;
+  ~5x slower per short utterance in this VM — see
+  ``documentation/voice.md``).
 - Short Urdu clips are sometimes misdetected as Hindi; transcription
   applies a documented two-pass rule (auto-detect, then a forced
   ``ur`` retry when detection is Hindi, another language, or low
@@ -32,7 +35,7 @@ from dataclasses import dataclass
 
 from voice.errors import STTUnavailable
 
-DEFAULT_MODEL = os.environ.get("UNIQUE_AI_WHISPER_MODEL", "base")
+DEFAULT_MODEL = os.environ.get("UNIQUE_AI_WHISPER_MODEL", "small")
 SAMPLE_RATE = 16000
 
 

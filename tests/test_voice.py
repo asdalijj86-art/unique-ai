@@ -557,7 +557,7 @@ def test_voice_status_owner_payload(client):
     assert "no API key" in providers["gemini-tts"]["note"]
     assert providers["piper-tts"]["role"] == "local-fallback"
     assert data["stt"]["provider"] == "faster-whisper"
-    assert data["stt"]["model"] == "base"
+    assert data["stt"]["model"] == "small"
     assert data["vad"]["type"] == "energy-based"
     assert data["transport"]["audio_format"] == "16 kHz mono PCM16"
     personas = {p["name"]: p for p in data["personas"]}
