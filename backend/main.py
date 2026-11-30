@@ -182,6 +182,18 @@ the no-lie Study Studio (answers only from verified source text), the
 verified major-cities layer + straight-line routes, and the user's own
 isolated Side Browser workspace. The voice ``open_studio`` command is
 live for every target from Phase 8.
+
+Master Plan 2 v3, Phase 10 (Windows, Chromebook and other platform
+compatibility, v3 §19, T-1/T-26/T-37) adds the versioned platform
+surface under ``/api/v1/platforms/*`` — the corrected §19 order
+(Chromebook PWA first, amendments §A), platform detection from the
+user-agent + Electron environment, the Electron version record
+(35.7.5 adopted as the tested version for the Linux build only —
+amendments §E decision 7), install guidance per platform, and the
+T-26 five-number size measurements with an honest status per number
+(measured / documented / untested / not-applicable). Windows 7 is
+excluded, not unknown. No platform is claimed working without being
+built and launched; untested-on-device is labelled, never passed.
 """
 
 from __future__ import annotations
@@ -387,6 +399,18 @@ from security.privacy import (
     RETENTION_STATEMENT,
     export_all_user_data,
     verify_deletion,
+)
+
+# Master Plan 2 v3, Phase 10 (platforms, §19): the platform matrix,
+# detection, Electron version record and T-26 size measurements.
+from platforms import (
+    ELECTRON_RECORD,
+    PLATFORMS,
+    detect_platform,
+    get_platform,
+    installed_electron_version,
+    measure_sizes,
+    platform_order,
 )
 
 
@@ -2664,6 +2688,112 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/privacy/retention")
     def api_v1_privacy_retention(user: User = Depends(_current_owner)):
         return {"retention_statement": RETENTION_STATEMENT}
+
+    # --- Platforms, versioned (MP2 Phase 10, v3 §19, T-1/T-26/T-37) --
+    # The corrected §19 platform order (amendments §A, Chromebook
+    # FIRST) is the single source of truth: platforms/matrix.py.
+    # Read-only surface — any signed-in user may read it; nothing
+    # here mutates anything, so no owner-only gate and no Master Lock
+    # gate. Every size carries its own status (measured / documented /
+    # untested / not-applicable) — an untested platform is labelled
+    # UNTESTED, never passed (T-1's own method). Windows 7 is
+    # EXCLUDED, not unknown: GET /api/v1/platforms/windows-7 answers
+    # with status "excluded" instead of 404.
+
+    @app.get("/api/v1/platforms")
+    def api_v1_list_platforms(user: User = Depends(_current_user)):
+        return {
+            "platforms": PLATFORMS,
+            "order": platform_order(),
+            "note": (
+                "Corrected §19 order (amendments §A): Chromebook PWA "
+                "first. Windows 7 is excluded. 'verified' is the honest "
+                "test state for this install — a platform marked "
+                "'untested-on-device' was never launched on real "
+                "hardware here and must not be called passed."
+            ),
+        }
+
+    @app.get("/api/v1/platforms/detect")
+    def api_v1_detect_platform(
+        request: Request,
+        electron_platform: str | None = None,
+        electron_version: str | None = None,
+        user: User = Depends(_current_user),
+    ):
+        # NOTE: this route must stay ABOVE /api/v1/platforms/{id} —
+        # FastAPI matches "/detect" against "{id}" otherwise.
+        result = detect_platform(
+            request.headers.get("user-agent"),
+            electron_platform=electron_platform,
+            electron_version=electron_version,
+        )
+        return result
+
+    @app.get("/api/v1/platforms/electron")
+    def api_v1_electron_record(user: User = Depends(_current_user)):
+        installed = installed_electron_version()
+        record = dict(ELECTRON_RECORD)
+        record["installed_version"] = installed
+        record["installed_matches_record"] = installed == ELECTRON_RECORD["version"]
+        return record
+
+    @app.get("/api/v1/platforms/{platform_id}")
+    def api_v1_get_platform(
+        platform_id: str, user: User = Depends(_current_user)
+    ):
+        entry = get_platform(platform_id)
+        if entry is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Unknown platform: {platform_id!r}",
+            )
+        return entry
+
+    @app.get("/api/v1/platforms/{platform_id}/sizes")
+    def api_v1_platform_sizes(
+        platform_id: str, user: User = Depends(_current_user)
+    ):
+        if get_platform(platform_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Unknown platform: {platform_id!r}",
+            )
+        return {
+            "platform_id": platform_id,
+            "sizes": measure_sizes()[platform_id],
+            "note": (
+                "T-26 five numbers: download package, installed base "
+                "app, optional voice models, full offline models, "
+                "post-update storage. Each carries measured / "
+                "documented / untested / not-applicable — an untested "
+                "number is stated as untested, never invented. The "
+                "<1 GB base-install target is a target, not a "
+                "guarantee (amendments §C V3-4)."
+            ),
+        }
+
+    @app.get("/api/v1/platforms/{platform_id}/install")
+    def api_v1_platform_install(
+        platform_id: str, user: User = Depends(_current_user)
+    ):
+        entry = get_platform(platform_id)
+        if entry is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Unknown platform: {platform_id!r}",
+            )
+        return {
+            "platform_id": platform_id,
+            "name": entry["name"],
+            "status": entry["status"],
+            "route": entry["route"],
+            "electron_required": entry["electron_required"],
+            "browser_floor": entry["browser_floor"],
+            "install_steps": entry["install_steps"],
+            "verified": entry["verified"],
+            "verification_note": entry["verification_note"],
+        }
 
     # --- Personas, versioned (MP2 Phase 4, v3 §3, T-3/T-4) ------------
     # The same persona surface as the Plan 1 ``/api/personas`` routes
