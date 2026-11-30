@@ -132,7 +132,7 @@ def test_postgres_ddl_compiles_for_all_tables():
     — the Postgres schema check that is possible without a live
     server. A SQLite-only construct would fail or mistranslate here."""
     ddl = compile_postgres_ddl()
-    assert len(ddl) == 15
+    assert len(ddl) == 16
     for required in (
         "users",
         "sessions",
@@ -140,6 +140,7 @@ def test_postgres_ddl_compiles_for_all_tables():
         "sync_changes",
         "sync_queue",
         "account_deletion_requests",
+        "api_keys",
     ):
         assert required in ddl
     # Per-device columns made it into the Postgres DDL.
@@ -148,6 +149,10 @@ def test_postgres_ddl_compiles_for_all_tables():
     assert "last_seen_at" in ddl["sessions"]
     # Postgres uses sequences, not SQLite autoincrement keywords.
     assert "SERIAL" in ddl["sync_changes"]
+    # Phase 9 (v3): the per-person encrypted API-key store — one row
+    # per (owner, provider), enforced by the unique constraint.
+    assert "SERIAL" in ddl["api_keys"]
+    assert "uq_api_keys_user_provider" in ddl["api_keys"]
 
 
 def test_describe_database_never_leaks_password():
@@ -167,9 +172,9 @@ def test_describe_database_never_leaks_password():
 def test_migrations_idempotent_and_versioned(tmp_path):
     path = tmp_path / "mig.db"
     engine = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
-    assert apply_migrations(engine) == SCHEMA_VERSION == 2
-    assert apply_migrations(engine) == 2  # second run changes nothing
-    assert get_schema_version(engine) == 2
+    assert apply_migrations(engine) == SCHEMA_VERSION == 3
+    assert apply_migrations(engine) == 3  # second run changes nothing
+    assert get_schema_version(engine) == 3
     tables = inspect(engine).get_table_names()
     for required in ("schema_migrations", "sync_changes", "sync_queue", "account_deletion_requests"):
         assert required in tables
@@ -190,7 +195,7 @@ def test_migrations_upgrade_legacy_sessions_table(tmp_path):
                 "expires_at TIMESTAMP NOT NULL, created_at TIMESTAMP NOT NULL)"
             )
         )
-    assert apply_migrations(engine) == 2
+    assert apply_migrations(engine) == 3
     columns = {c["name"] for c in inspect(engine).get_columns("sessions")}
     assert {"device_id", "device_name", "last_seen_at"} <= columns
     engine.dispose()
@@ -205,7 +210,7 @@ def test_init_db_runs_migrations(tmp_path):
         init_db(settings)
         from database.session import get_engine
 
-        assert get_schema_version(get_engine(settings)) == 2
+        assert get_schema_version(get_engine(settings)) == 3
     finally:
         reset_engine()
 
@@ -329,7 +334,7 @@ def test_api_v1_status(client):
     assert body["api_version"] == "1"
     assert body["app_version"] == "0.9.0"
     assert body["database"]["backend"] == "sqlite"
-    assert body["schema_version"] == 2
+    assert body["schema_version"] == 3
     assert body["cloud"]["true_24_7"] is False
     assert body["cloud"]["free_only"] is True
     assert body["locked"] is False
@@ -663,7 +668,7 @@ def test_backup_restore_roundtrip(client, db_session, tmp_path):
     backup_path = str(tmp_path / "backup.json")
     envelope = build_cloud_backup_file(db_session, settings, backup_path, owner.id)
     assert envelope["encrypted"] is True
-    assert envelope["source"]["schema_version"] == 2
+    assert envelope["source"]["schema_version"] == 3
     assert envelope["source"]["git_head"]  # provenance recorded
     assert os.path.exists(backup_path)
     verified = verify_cloud_backup_file(backup_path)

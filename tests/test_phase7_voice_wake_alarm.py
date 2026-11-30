@@ -812,11 +812,11 @@ def test_alarm_check_fires_with_network_blocked(client, monkeypatch):
 
 
 def test_alarms_need_no_schema_change(tmp_path):
-    """Alarms live in the preferences table (one row per alarm), so a
-    genuine pre-Phase-7 (v2) database works for alarms as-is:
-    apply_migrations adds no table, schema version stays 2, and the
-    Postgres table count stays 15 (test_postgres_ddl_compiles_for_all_
-    tables pins it)."""
+    """Alarms live in the preferences table (one row per alarm), so
+    alarms need no table of their own: a fresh database migrates to
+    schema version 3 (v3 adds the Phase 9 api_keys table, not an
+    alarms table), no "alarms" table exists, and the Postgres table
+    count is 16 (test_postgres_ddl_compiles_for_all_tables pins it)."""
     from sqlalchemy import create_engine, inspect
     from sqlalchemy.orm import sessionmaker
 
@@ -825,8 +825,8 @@ def test_alarms_need_no_schema_change(tmp_path):
 
     path = tmp_path / "pre7.db"
     engine = create_engine(f"sqlite:///{path}")
-    assert apply_migrations(engine) == 2
-    assert get_schema_version(engine) == 2
+    assert apply_migrations(engine) == 3
+    assert get_schema_version(engine) == 3
     assert "alarms" not in inspect(engine).get_table_names()
     db = sessionmaker(bind=engine)()
     user = User(username="owner", password_hash="x")
@@ -840,7 +840,7 @@ def test_alarms_need_no_schema_change(tmp_path):
     assert [a["id"] for a in svc.due()] == [alarm["id"]]
     fired = svc.check_and_fire()
     assert len(fired) == 1 and fired[0]["status"] == "fired"
-    assert get_schema_version(engine) == 2
+    assert get_schema_version(engine) == 3
     assert "alarms" not in inspect(engine).get_table_names()
 
 

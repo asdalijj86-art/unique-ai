@@ -18,6 +18,13 @@ Tables:
   to the task distribution engine; its subtasks are ``agent_tasks`` rows
   linked through ``AgentTask.distributed_task_id``
 - audit_logs — security audit trail (auth events, etc.)
+- api_keys — Master Plan 2 v3, Phase 9 (§16/§17): one ENCRYPTED API key
+  per (owner, provider). The ciphertext is AES-256-GCM (see
+  ``security/api_keys.py``); the plaintext key NEVER lives in the
+  database, in a log, or in an API response. This is the 16th table —
+  the Phase 8 "15-table pin" was a Phase 8 statement about that
+  phase's scope (no new table needed then), not a plan rule; Phase 9's
+  per-person key store is the feature that needs the table.
 """
 
 from __future__ import annotations
@@ -146,6 +153,13 @@ class User(Base, TimestampMixin):
     # security/account_deletion.py for the retention limits.
     deletion_requests: Mapped[list["AccountDeletionRequest"]] = relationship(
         "AccountDeletionRequest", back_populates="user"
+    )
+    # Phase 9 (Master Plan 2 v3, §16/§17): per-person encrypted API
+    # keys. Deleted with the user — account deletion removes the
+    # rows (see security/account_deletion.py), so a deleted owner's
+    # keys are gone, not orphaned.
+    api_keys: Mapped[list["ApiKey"]] = relationship(
+        "ApiKey", back_populates="user", cascade="all, delete-orphan"
     )
 
 
@@ -523,3 +537,47 @@ class AccountDeletionRequest(Base):
     retained_summary: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
 
     user: Mapped["User | None"] = relationship("User", back_populates="deletion_requests")
+
+
+# ---------------------------------------------------------------------------
+# Master Plan 2 v3, Phase 9 (integrations, security, privacy) — per-person
+# encrypted API keys (v3 §16/§17, supplement §2).
+# ---------------------------------------------------------------------------
+
+
+class ApiKey(Base, TimestampMixin):
+    """One encrypted API key per (owner, provider).
+
+    ``provider`` is one of the eight integration names (``whatsapp``,
+    ``facebook``, ``instagram``, ``tiktok``, ``youtube``, ``gmail``,
+    ``drive``, ``calendar``) or ``gemini`` (the model provider).
+    Nothing else is an accepted provider — a key for an invented
+    provider is refused at the service layer, never stored.
+
+    ``encrypted_value`` is the AES-256-GCM ciphertext from
+    ``security.memory_encryption.encrypt_memory`` (the same master key
+    and the same no-plaintext-fallback rule as long-term memory; see
+    ``security/api_keys.py``). The plaintext key is NEVER stored,
+    logged, or returned by any API — listings carry only ``key_hint``
+    (the last 4 characters, stored at write time so listing never
+    needs to decrypt) and the masked display value.
+    """
+
+    __tablename__ = "api_keys"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    # AES-256-GCM ciphertext (versioned ``mem-v1:…`` token).
+    encrypted_value: Mapped[str] = mapped_column(Text, nullable=False)
+    # Last 4 characters of the key, for masked display (``••••abcd``).
+    key_hint: Mapped[str] = mapped_column(String(8), nullable=False, default="")
+    # When the key was last replaced (rotation). NULL = never rotated.
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    user: Mapped["User"] = relationship("User", back_populates="api_keys")
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "provider", name="uq_api_keys_user_provider"),
+        Index("ix_api_keys_user_provider", "user_id", "provider"),
+    )

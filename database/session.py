@@ -60,9 +60,10 @@ def init_db(settings: Settings | None = None) -> None:
 
     The old lightweight SQLite ALTER TABLE migrations for Phase 5/7
     columns are subsumed by the versioned migrations (v1 creates the
-    base schema, v2 adds the Phase 2 tables + session device columns);
-    ``create_all`` inside the migrations stays idempotent, so calling
-    ``init_db`` on an already-migrated database changes nothing.
+    base schema, v2 adds the Phase 2 tables + session device columns,
+    v3 adds the Phase 9 api_keys table); ``create_all`` inside the
+    migrations stays idempotent, so calling ``init_db`` on an
+    already-migrated database changes nothing.
     """
     engine = get_engine(settings)
     apply_migrations(engine)

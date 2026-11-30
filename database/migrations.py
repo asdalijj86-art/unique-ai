@@ -13,6 +13,11 @@ Versions:
 - v2 — Phase 2 cloud base: per-device session columns, the sync
   change-history + offline-queue tables, and the account-deletion
   request table (user decision 1 + 2).
+- v3 — Phase 9 (integrations, security, privacy): the per-person
+  encrypted API-key store (``api_keys`` table, one row per
+  (owner, provider)). A pre-Phase-9 database at v2 gains the table
+  here; fresh databases get it from ``create_all`` in the v1 branch
+  and this step is a no-op for them.
 """
 
 from __future__ import annotations
@@ -30,9 +35,9 @@ from sqlalchemy import (
     text,
 )
 
-from database.models import Base
+from database.models import ApiKey, Base
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _MIGRATION_TABLE = "schema_migrations"
 
@@ -117,6 +122,52 @@ def _ensure_column(conn, dialect_name: str, table: str, column: str, ddl_type: s
         conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}"))
 
 
+def _ensure_api_keys_table(conn, dialect_name: str) -> None:
+    """Create the Phase 9 ``api_keys`` table on a pre-Phase-9 database.
+
+    No-op when the table already exists (fresh databases get it from
+    ``create_all`` in the v1 branch, and a second run changes
+    nothing). The DDL matches ``database.models.ApiKey`` exactly —
+    including the ``uq_api_keys_user_provider`` unique constraint and
+    the three indexes — so a migrated database and a fresh database
+    end up with the same table.
+
+    PostgreSQL: explicit ``CREATE TABLE IF NOT EXISTS`` + ``CREATE
+    INDEX IF NOT EXISTS`` (``TIMESTAMP WITH TIME ZONE`` for the
+    model's ``DateTime(timezone=True)`` columns). SQLite / other
+    dialects: inspector check, then create the model's table.
+    """
+    inspector = inspect(conn)
+    if "api_keys" in inspector.get_table_names():
+        return
+    if dialect_name == "postgresql":
+        conn.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS api_keys ("
+                "id SERIAL PRIMARY KEY, "
+                "user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, "
+                "provider VARCHAR(32) NOT NULL, "
+                "encrypted_value TEXT NOT NULL, "
+                "key_hint VARCHAR(8) NOT NULL DEFAULT '', "
+                "rotated_at TIMESTAMP WITH TIME ZONE NULL, "
+                "created_at TIMESTAMP WITH TIME ZONE NOT NULL, "
+                "updated_at TIMESTAMP WITH TIME ZONE NOT NULL, "
+                "CONSTRAINT uq_api_keys_user_provider UNIQUE (user_id, provider)"
+                ")"
+            )
+        )
+        for index, columns in (
+            ("ix_api_keys_user_provider", "user_id, provider"),
+            ("ix_api_keys_user_id", "user_id"),
+            ("ix_api_keys_provider", "provider"),
+        ):
+            conn.execute(
+                text(f"CREATE INDEX IF NOT EXISTS {index} ON api_keys ({columns})")
+            )
+        return
+    ApiKey.__table__.create(bind=conn, checkfirst=True)
+
+
 def apply_migrations(engine) -> int:
     """Apply every pending migration, in order. Returns the schema
     version afterwards. Safe to call on every startup (``init_db``)."""
@@ -149,4 +200,12 @@ def apply_migrations(engine) -> int:
                 _ensure_column(conn, engine.dialect.name, "sessions", column, ddl_type)
             _record_version(conn, 2)
             current = 2
+        if current < 3:
+            # v3 — Phase 9 per-person encrypted API-key store. A
+            # pre-Phase-9 database gains the api_keys table here;
+            # fresh databases already have it (create_all, v1) and
+            # this step is a no-op for them.
+            _ensure_api_keys_table(conn, engine.dialect.name)
+            _record_version(conn, 3)
+            current = 3
     return current
