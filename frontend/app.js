@@ -553,6 +553,22 @@
     });
   }
 
+  /* ---------- Phase 10 (platforms): install prompt ---------- */
+  /* The browser fires beforeinstallprompt when the PWA is
+     installable. We keep the event (never auto-prompt — the user
+     installs when THEY choose, from the Platforms drawer) and clear
+     it once the app is installed. On a browser that never fires it
+     (Firefox, Safari), the drawer says so and points at the browser
+     menu instead — no fake install button is ever shown. */
+  var deferredInstallPrompt = null;
+  window.addEventListener("beforeinstallprompt", function (event) {
+    event.preventDefault();
+    deferredInstallPrompt = event;
+  });
+  window.addEventListener("appinstalled", function () {
+    deferredInstallPrompt = null;
+  });
+
   /* ---------- personas + avatars ---------- */
   function setSpeaking(persona, on) {
     var card = persona === "unique" ? $("avatarUnique") : $("avatarUnica");
@@ -1800,6 +1816,123 @@
       });
       row.appendChild(stopBtn);
       body.appendChild(row);
+    });
+  }
+
+  /* ---------- Phase 10 (platforms): Platforms drawer ---------- */
+  /* Per-platform cards in the corrected §19 order (Chromebook PWA
+     first), each with its status, install guidance, size table and
+     an honest UNTESTED label where the platform was never launched
+     on real hardware here. The install button only appears when the
+     browser actually fired beforeinstallprompt — otherwise the
+     drawer points at the browser menu; no fake install button. */
+  function openPlatforms() {
+    openDrawer("Platforms — where UNIQUE AI runs", function (body) {
+      phase3Note(body, "Chromebook PWA first — no Electron is required on the Chromebook. Windows 7 is fully excluded. A platform marked UNTESTED was never launched on real hardware here and must not be taken as verified.");
+      var msg = document.createElement("p");
+      msg.className = "muted";
+      msg.setAttribute("role", "status");
+      body.appendChild(msg);
+      api("/api/v1/platforms/detect" + (
+        (window.uniqueAI && window.uniqueAI.platform)
+          ? "?electron_platform=" + encodeURIComponent(window.uniqueAI.platform)
+            + "&electron_version=" + encodeURIComponent(window.uniqueAI.electronVersion || "")
+          : ""
+      )).then(function (detected) {
+        if (!detected) return;
+        var p = document.createElement("p");
+        p.textContent = "This device looks like: " + detected.platform_id + " — " + detected.note;
+        body.appendChild(p);
+      }).catch(function () { /* detection is informational; the list below still loads */ });
+      if (deferredInstallPrompt) {
+        var installBtn = document.createElement("button");
+        installBtn.className = "btn btn-small btn-primary";
+        installBtn.type = "button";
+        installBtn.textContent = "Install UNIQUE AI on this device";
+        installBtn.addEventListener("click", function () {
+          var promptEvent = deferredInstallPrompt;
+          deferredInstallPrompt = null;
+          promptEvent.prompt();
+          promptEvent.userChoice.then(function (choice) {
+            msg.textContent = choice.outcome === "accepted"
+              ? "Installing UNIQUE AI…"
+              : "Install dismissed — you can install later from the browser menu.";
+          }).catch(function () { msg.textContent = "Install prompt closed."; });
+        });
+        body.appendChild(installBtn);
+      } else {
+        phase3Note(body, "No install prompt is waiting in this browser right now — install from the browser menu (Chrome: menu → “Install UNIQUE AI”). Firefox and Safari do not offer the prompt; the menu route still works where the browser supports it.");
+      }
+      api("/api/v1/platforms").then(function (res) {
+        if (!res) return;
+        res.platforms.forEach(function (entry) {
+          var card = document.createElement("div");
+          card.className = "int-card";
+          var h = document.createElement("h3");
+          h.textContent = entry.order + ". " + entry.name + " — " + entry.status
+            + (entry.verified === "verified-here" ? "" : " (" + entry.verified + ")");
+          card.appendChild(h);
+          var sum = document.createElement("p");
+          sum.textContent = entry.summary;
+          card.appendChild(sum);
+          var floor = document.createElement("p");
+          floor.className = "muted";
+          floor.textContent = "Needs: " + entry.browser_floor;
+          card.appendChild(floor);
+          if (entry.install_steps && entry.install_steps.length) {
+            var ol = document.createElement("ol");
+            entry.install_steps.forEach(function (step) {
+              var li = document.createElement("li");
+              li.textContent = step;
+              ol.appendChild(li);
+            });
+            card.appendChild(ol);
+          }
+          var note = document.createElement("p");
+          note.className = "muted";
+          note.textContent = entry.verification_note;
+          card.appendChild(note);
+          var sizeBtn = document.createElement("button");
+          sizeBtn.className = "btn btn-small";
+          sizeBtn.type = "button";
+          sizeBtn.textContent = "Show sizes (T-26)";
+          sizeBtn.addEventListener("click", function () {
+            api("/api/v1/platforms/" + entry.id + "/sizes").then(function (sres) {
+              if (!sres) return;
+              var table = document.createElement("table");
+              table.className = "size-table";
+              var head = document.createElement("tr");
+              ["Measure", "Size (MB)", "Status", "Note"].forEach(function (col) {
+                var th = document.createElement("th");
+                th.textContent = col;
+                head.appendChild(th);
+              });
+              table.appendChild(head);
+              Object.keys(sres.sizes).forEach(function (key) {
+                var row = document.createElement("tr");
+                var v = sres.sizes[key];
+                [key, v.mb === null ? "—" : String(v.mb), v.status, v.note].forEach(function (cell) {
+                  var td = document.createElement("td");
+                  td.textContent = cell;
+                  row.appendChild(td);
+                });
+                table.appendChild(row);
+              });
+              card.appendChild(table);
+              sizeBtn.disabled = true;
+            }).catch(function (err) { drawerError(card, err); });
+          });
+          card.appendChild(sizeBtn);
+          body.appendChild(card);
+        });
+        var el = document.createElement("p");
+        el.className = "muted";
+        api("/api/v1/platforms/electron").then(function (erec) {
+          if (!erec) return;
+          el.textContent = "Electron " + erec.version + " (" + erec.builder + "): " + erec.decision;
+          body.appendChild(el);
+        }).catch(function () { /* electron record is informational */ });
+      }).catch(function (err) { drawerError(body, err); });
     });
   }
 
@@ -3638,6 +3771,7 @@
   $("notificationsBtn").addEventListener("click", openNotifications);
   $("securityBtn").addEventListener("click", openSecurity);
   $("privacyBtn").addEventListener("click", openPrivacy);
+  $("platformsBtn").addEventListener("click", openPlatforms);
   $("cameraBtn").addEventListener("click", openCamera);
   /* The camera must never run while the tab is hidden — the user
      must be able to SEE the LIVE indicator while it is on (ported
