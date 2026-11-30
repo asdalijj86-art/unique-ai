@@ -1075,3 +1075,516 @@ def test_pwa_alarm_bar_and_phase7_calls_present(client):
     assert "comes in Phase 7" in js
     assert "arrives in Phase 7" in js
     assert "no live audio is claimed here" in js
+
+
+# ----------------------------------------------------------------------
+# Phase 7 FIXES (verifier defects, 2026-11-30) — new tests only
+#
+# Defect 1: voice/offline.py reported Whisper STT "available": True as
+#   a hardcoded constant, not from live leg state. The offline matrix
+#   now derives it from voice/stt.py describe() (load_error).
+# Defect 2: exact-substring parsing broke live voice routing — 0/4
+#   verifier utterances routed on real Piper -> Whisper audio, while
+#   routing with exact transcripts was 23/23. The shared
+#   normalisation layer (voice/normalize.py) now runs before wake-word
+#   and voice-command matching, and a bare "Unique" wakes an armed
+#   session. Each verifier utterance below has a regression test by
+#   name; the live end-to-end re-probe is scripts-level (see the fix
+#   report), not a unit test.
+# ----------------------------------------------------------------------
+
+from voice.normalize import normalize_transcript
+from voice.offline import describe_offline
+from voice.service import VoiceService
+
+
+# -- normalisation layer -----------------------------------------------
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("یونکا کو بلو", "یونیکا کو بلاؤ"),
+        ("مجھے یونی کا سے بات کرنی ہے", "مجھے یونیکا سے بات کرنی ہے"),
+        (
+            "آلرم لگا دو سبہ ساتھ بجے کام کے لئے",
+            "الارم لگا دو صبح سات بجے کام کے لیے",
+        ),
+        ("ہے یونیک", "ہے یونیک"),
+        ("الارم لگا دو، صبح سات بجے، کام کے لیے", "الارم لگا دو، صبح سات بجے، کام کے لیے"),
+        # Phrase-scoped fixes must not rewrite the real word elsewhere.
+        ("میرے ساتھ چلو", "میرے ساتھ چلو"),
+        ("میں چائے پی رہی ہوں", "میں چائے پی رہی ہوں"),
+        # Orthographic variants collapse to the canonical form.
+        ("لئے", "لیے"),
+        ("كتاب", "کتاب"),
+        ("", ""),
+    ],
+)
+def test_fix_normalise_transcript_variants(raw, expected):
+    assert normalize_transcript(raw) == expected
+
+
+def test_fix_normalise_is_idempotent():
+    text = "آلرم لگا دو سبہ ساتھ بجے کام کے لئے"
+    once = normalize_transcript(text)
+    assert normalize_transcript(once) == once
+
+
+# -- Defect 2, regression: the 4 verifier live utterances -------------
+
+def test_fix_live_regression_whisper_yunka_ko_blo_routes_switch():
+    """Verifier live utterance 1: Piper "یونیکا کو بلاؤ" -> Whisper
+    "یونکا کو بلو" — must still route to switch_persona/unica."""
+    command = parse_voice_command("یونکا کو بلو")
+    assert command is not None
+    assert command.action == "switch_persona"
+    assert command.target == "unica"
+
+
+def test_fix_live_regression_whisper_unique_bare_wakes_when_armed():
+    """Verifier live utterance 2: Piper "ہے یونیک" -> Whisper "Unique"
+    — must wake a wake-armed session, and only then."""
+    assert detect_wake_word("Unique", armed=True) is True
+    assert strip_wake_word("Unique", armed=True) == ""
+    assert detect_wake_word("Unique") is False
+    assert detect_wake_word("Unique", armed=False) is False
+    assert detect_wake_word("یونیک", armed=True) is True
+
+
+@_run
+async def test_fix_live_regression_whisper_unique_bare_wakes_session():
+    """Armed session, stub STT delivering the bare Whisper transcript
+    "Unique": emits wake_word_detected and prompts (empty remainder),
+    instead of ignoring the utterance."""
+    brain_calls = []
+
+    async def answer(text, persona):
+        brain_calls.append(text)
+        return "should not happen"
+
+    session = VoiceSession(
+        persona="unica",
+        settings=load_voice_settings("unica"),
+        stt=_StubSTT("Unique"),
+        tts=_HoldingTTS(),
+        answer=answer,
+        wake_word_enabled=True,
+    )
+    session.start_listening()
+    assert session.state == "waiting_for_wake"
+    events = await _drive_utterance(session)
+    assert any(e["type"] == "wake_word_detected" for e in events)
+    assert brain_calls == []
+    assert session.state == "listening"
+    await session.stop()
+
+
+def test_fix_live_regression_whisper_alarm_variant_routes_set_alarm():
+    """Verifier live utterance 3: Piper "الارم لگا دو، صبح سات بجے،
+    کام کے لیے" -> Whisper "آلرم لگا دو سبہ ساتھ بجے کام کے لئے" —
+    must route to set_alarm, complete, 07:00, purpose "کام" (not the
+    trigger phrase leaking into the purpose)."""
+    command = parse_voice_command("آلرم لگا دو سبہ ساتھ بجے کام کے لئے")
+    assert command is not None
+    assert command.action == "set_alarm"
+    assert isinstance(command.alarm, AlarmParseResult)
+    assert command.alarm.complete
+    assert command.alarm.hour_24 == 7
+    assert command.alarm.minute == 0
+    assert command.alarm.purpose == "کام"
+
+
+def test_fix_live_regression_whisper_yuni_ka_routes_switch():
+    """Verifier live utterance 4: Piper "مجھے یونیکا سے بات کرنی ہے"
+    -> Whisper "مجھے یونی کا سے بات کرنی ہے" — must still route to
+    switch_persona/unica."""
+    command = parse_voice_command("مجھے یونی کا سے بات کرنی ہے")
+    assert command is not None
+    assert command.action == "switch_persona"
+    assert command.target == "unica"
+
+
+def test_fix_alarm_parse_no_comma_variant_purpose_is_clean():
+    """The Whisper variant drops the commas, so the whole utterance is
+    one segment — the purpose must still be just "کام"."""
+    parsed = parse_alarm_text("آلرم لگا دو سبہ ساتھ بجے کام کے لئے")
+    assert parsed.complete
+    assert parsed.hour_24 == 7
+    assert parsed.purpose == "کام"
+    # Canonical comma form is unchanged by the same code path.
+    canonical = parse_alarm_text("الارم لگا دو، صبح سات بجے، کام کے لیے")
+    assert canonical.complete and canonical.purpose == "کام"
+
+
+def test_fix_alarm_parse_normalised_eight_oclock():
+    """Normalisation rewrites آ -> ا ("آٹھ" -> "اٹھ") — the hour table
+    must still resolve 8."""
+    parsed = parse_alarm_text("الارم لگا دو، صبح آٹھ بجے، کام کے لیے")
+    assert parsed.complete
+    assert parsed.hour_24 == 8
+    assert parsed.purpose == "کام"
+
+
+# -- Defect 2, false-trigger guard (must still hold) --------------------
+
+@pytest.mark.parametrize(
+    "background",
+    [
+        "that's a unique idea",
+        "tell unique about the meeting",
+        "hey, you are unique",
+        "is this unique or not",
+    ],
+)
+def test_fix_wake_word_armed_ignores_unique_inside_a_sentence(background):
+    """Bare-"Unique"-when-armed wakes ONLY a lone "Unique" utterance:
+    "unique" inside any longer sentence never wakes, armed or not."""
+    assert detect_wake_word(background, armed=True) is False
+    assert detect_wake_word(background, armed=False) is False
+
+
+@_run
+async def test_fix_armed_session_ignores_unique_inside_a_sentence():
+    """Armed session hearing "that's a unique idea" stays waiting —
+    no wake, no brain turn, no reply."""
+    brain_calls = []
+
+    async def answer(text, persona):
+        brain_calls.append(text)
+        return "should not happen"
+
+    session = VoiceSession(
+        persona="unica",
+        settings=load_voice_settings("unica"),
+        stt=_StubSTT("that's a unique idea"),
+        tts=_HoldingTTS(),
+        answer=answer,
+        wake_word_enabled=True,
+    )
+    session.start_listening()
+    events = await _drive_utterance(session)
+    assert not any(e["type"] == "wake_word_detected" for e in events)
+    assert brain_calls == []
+    assert session.state == "waiting_for_wake"
+    await session.stop()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "میرے ساتھ چلو",
+        "یونی کا داخلہ کب ہے؟",
+        "that's a unique idea",
+        "What is the capital of France?",
+    ],
+)
+def test_fix_normalisation_creates_no_false_commands(text):
+    """Normalisation must not invent commands: the joined name in an
+    unrelated sentence, and "ساتھ" outside a time, stay ordinary chat."""
+    assert parse_voice_command(text) is None
+
+
+# -- Defect 1: Whisper leg in the offline matrix ------------------------
+
+def _whisper_leg(monkeypatch=None):
+    """The whisper-stt row of the matrix for a fresh VoiceService."""
+    return {
+        f["name"]: f
+        for f in describe_offline(VoiceService())["offline_available"]
+    }["whisper-stt"]
+
+
+def test_fix_offline_whisper_healthy_leg_reports_available(monkeypatch):
+    """(a) A healthy Whisper leg — model loaded in this process, no
+    load error — reports available, and the note says it is loaded."""
+    monkeypatch.setattr("voice.stt._MODEL", object())
+    monkeypatch.setattr("voice.stt._MODEL_NAME", "base")
+    monkeypatch.setattr("voice.stt._MODEL_ERROR", None)
+    leg = _whisper_leg()
+    assert leg["available"] is True
+    assert "loaded in this process" in leg["note"]
+
+
+def test_fix_offline_whisper_load_error_reports_unavailable(monkeypatch):
+    """(b) A broken/missing model — simulated via load_error — reports
+    NOT available, and the note carries the error."""
+    monkeypatch.setattr("voice.stt._MODEL", None)
+    monkeypatch.setattr("voice.stt._MODEL_NAME", "base")
+    monkeypatch.setattr("voice.stt._MODEL_ERROR", "simulated: model file missing")
+    leg = _whisper_leg()
+    assert leg["available"] is False
+    assert "simulated: model file missing" in leg["note"]
+
+
+def test_fix_offline_whisper_never_loaded_reports_available_not_yet_loaded(
+    monkeypatch,
+):
+    """Before the first transcription in a fresh process the model is
+    not loaded yet and no load was attempted — the leg reports
+    available (first use loads it) and the note says so honestly,
+    instead of claiming a loaded model."""
+    monkeypatch.setattr("voice.stt._MODEL", None)
+    monkeypatch.setattr("voice.stt._MODEL_NAME", None)
+    monkeypatch.setattr("voice.stt._MODEL_ERROR", None)
+    leg = _whisper_leg()
+    assert leg["available"] is True
+    assert "not loaded yet" in leg["note"]
+
+
+def test_fix_offline_endpoint_whisper_load_error_reports_unavailable(
+    client, monkeypatch
+):
+    """The API surface reports the same: with a recorded Whisper load
+    failure, GET /api/v1/voice/offline shows whisper-stt unavailable."""
+    monkeypatch.setattr("voice.stt._MODEL", None)
+    monkeypatch.setattr("voice.stt._MODEL_NAME", "base")
+    monkeypatch.setattr("voice.stt._MODEL_ERROR", "simulated: model file missing")
+    owner = _owner_headers(client)
+    data = client.get("/api/v1/voice/offline", headers=owner).json()
+    offline = {f["name"]: f for f in data["offline_available"]}
+    assert offline["whisper-stt"]["available"] is False
+    assert "simulated: model file missing" in offline["whisper-stt"]["note"]
+
+
+# ----------------------------------------------------------------------
+# Phase 7 FIXES, round 2 — live sample 2 (2026-11-30)
+#
+# The first fix round covered the verifier's 4 frozen transcripts, but
+# a fresh live sample mangled the SAME 4 utterances differently again
+# (Piper synthesis is stochastic, Whisper varies run to run):
+#   "یونیکا کو بلاؤ" -> "ایونی ککو بلا"
+#   "ہے یونیک" -> "کیونی" (fused to one token)
+#   "... سات بجے ..." -> "... ساتھ بڑھے ..." (بجے as بڑھے)
+#   "مجھے یونیکا سے بات کرنی ہے" -> "مجھے یونی کا سے بات کر لی ہے"
+# The fix therefore generalises to the variance class — the "یون"
+# name core (voice/normalize.py is_name_like) in a full verb
+# construction — instead of adding four more frozen strings. These
+# tests pin the class, not just the samples.
+# ----------------------------------------------------------------------
+
+from voice.normalize import is_name_like, persona_for_name_token
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        # "ایونی" is NOT rewritten to "یونیکا" by normalisation — the
+        # name-core tolerance lives in the matcher (is_name_like), not
+        # in the global layer, so "ایونی" never corrupts other text.
+        ("ایونی ککو بلا", "ایونی کو بلا"),
+        ("مجھے یونی کا سے بات کر لی ہے", "مجھے یونیکا سے بات کر لی ہے"),
+        ("آلرم لگا دو سبہ ساتھ بڑھے کام کے لئے", "الارم لگا دو صبح سات بجے کام کے لیے"),
+    ],
+)
+def test_fix2_normalise_live_sample_2(raw, expected):
+    assert normalize_transcript(raw) == expected
+
+
+def test_fix2_live_sample2_yuni_kakko_bula_routes_switch():
+    """Live sample 2, utterance 1: "ایونی ککو بلا" routes to
+    switch_persona/unica (name mangled, کو doubled, بلاؤ as بلا)."""
+    command = parse_voice_command("ایونی ککو بلا")
+    assert command is not None
+    assert command.action == "switch_persona"
+    assert command.target == "unica"
+
+
+def test_fix2_live_sample2_kiuni_wakes_when_armed():
+    """Live sample 2, utterance 2: "کیونی" (fused "ہے یونیک") wakes a
+    wake-armed session, and only then."""
+    assert detect_wake_word("کیونی", armed=True) is True
+    assert strip_wake_word("کیونی", armed=True) == ""
+    assert detect_wake_word("کیونی") is False
+    assert detect_wake_word("ہے کیونی") is True
+    assert detect_wake_word("ہے یونیکا") is True
+
+
+@_run
+async def test_fix2_live_sample2_kiuni_wakes_session():
+    """Armed session, stub STT delivering "کیونی": emits
+    wake_word_detected and prompts, instead of ignoring it."""
+    brain_calls = []
+
+    async def answer(text, persona):
+        brain_calls.append(text)
+        return "should not happen"
+
+    session = VoiceSession(
+        persona="unica",
+        settings=load_voice_settings("unica"),
+        stt=_StubSTT("کیونی"),
+        tts=_HoldingTTS(),
+        answer=answer,
+        wake_word_enabled=True,
+    )
+    session.start_listening()
+    events = await _drive_utterance(session)
+    assert any(e["type"] == "wake_word_detected" for e in events)
+    assert brain_calls == []
+    await session.stop()
+
+
+def test_fix2_live_sample2_alarm_barhe_routes_set_alarm():
+    """Live sample 2, utterance 3: "آلرم لگا دو سبہ ساتھ بڑھے کام کے
+    لئے" routes to set_alarm, complete, 07:00, purpose "کام" — and a
+    bare "سات بڑھے" (no ساتھ) parses too."""
+    command = parse_voice_command("آلرم لگا دو سبہ ساتھ بڑھے کام کے لئے")
+    assert command is not None
+    assert command.action == "set_alarm"
+    assert command.alarm.complete
+    assert command.alarm.hour_24 == 7
+    assert command.alarm.purpose == "کام"
+    parsed = parse_alarm_text("الارم لگا دو، صبح سات بڑھے، کام کے لیے")
+    assert parsed.complete
+    assert parsed.hour_24 == 7
+    assert parsed.purpose == "کام"
+
+
+def test_fix2_live_sample2_kar_li_routes_switch():
+    """Live sample 2, utterance 4: "مجھے یونی کا سے بات کر لی ہے"
+    (کرنی split as کر لی) routes to switch_persona/unica."""
+    command = parse_voice_command("مجھے یونی کا سے بات کر لی ہے")
+    assert command is not None
+    assert command.action == "switch_persona"
+    assert command.target == "unica"
+
+
+@pytest.mark.parametrize(
+    "token, name_like, persona",
+    [
+        ("یونیکا", True, "unica"),
+        ("یونیک", True, "unique"),
+        ("یونکا", True, "unica"),
+        ("ایونی", True, "unica"),
+        ("کیونی", True, "unica"),
+        ("یونیورسٹی", False, "unica"),
+    ],
+)
+def test_fix2_name_like_and_persona_resolution(token, name_like, persona):
+    assert is_name_like(token) is name_like
+    assert persona_for_name_token(token) == persona
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "یونان جانا ہے",
+        "یونیورسٹی کھولو",
+        "یونین کی میٹنگ کب ہے",
+        "Tell UNICA I said hello",
+        "that's a unique idea",
+    ],
+)
+def test_fix2_name_like_words_are_not_commands(text):
+    """The tolerant name slot must not invent commands: a name-like
+    word without the full call construction stays ordinary chat."""
+    assert parse_voice_command(text) is None
+    assert detect_wake_word(text, armed=True) is False
+
+
+# ----------------------------------------------------------------------
+# Phase 7 FIXES, round 3 — live sample 3 (2026-11-30)
+#
+# Round 2's re-probe went 3/4: U1/U2/U4 routed, U3 failed on a THIRD
+# rendering of the time word — "سات بجے" -> "ساتھ بجی" (بجے as بجی;
+# sample 2 had بڑھے). The time word is therefore matched as a class
+# (voice/alarm.py _TIME_WORD_RE: ب + ج/ڑھ + ے/ی), and the normaliser's
+# "ساتھ" pair fix lists all four forms. These tests pin the class.
+# ----------------------------------------------------------------------
+
+def test_fix3_live_sample3_alarm_baji_routes_set_alarm():
+    """Live sample 3, utterance 3: "آلرم لگا دو سبہ ساتھ بجی کام کے
+    لئے" routes to set_alarm, complete, 07:00, purpose "کام"."""
+    command = parse_voice_command("آلرم لگا دو سبہ ساتھ بجی کام کے لئے")
+    assert command is not None
+    assert command.action == "set_alarm"
+    assert command.alarm.complete
+    assert command.alarm.hour_24 == 7
+    assert command.alarm.purpose == "کام"
+
+
+@pytest.mark.parametrize(
+    "time_word",
+    ["بجے", "بجی", "بڑھے", "بڑھی"],
+)
+def test_fix3_alarm_time_word_class_parses(time_word):
+    """Every member of the Whisper time-word class parses as 07:00."""
+    parsed = parse_alarm_text(
+        f"الارم لگا دو، صبح سات {time_word}، کام کے لیے"
+    )
+    assert parsed.complete
+    assert parsed.hour_24 == 7
+    assert parsed.purpose == "کام"
+
+
+def test_fix3_normalise_sath_time_word_variants():
+    """The "ساتھ" pair fix rewrites every time-word variant to
+    "سات بجے" — and a real "بڑھے" elsewhere is untouched."""
+    assert normalize_transcript("ساتھ بجی") == "سات بجے"
+    assert normalize_transcript("ساتھ بڑھی") == "سات بجے"
+    assert normalize_transcript("قیمتیں بڑھے") == "قیمتیں بڑھے"
+
+
+# ----------------------------------------------------------------------
+# Phase 7 FIXES, round 4 — live sample 4 (2026-11-30)
+#
+# Round 3's re-probe went 3/4 and round 4 went 0/4 — every sample
+# mangles the SAME utterances differently. Round 4's four:
+#   "یونیکا کو بلاؤ" -> "یعنی کا کو بلاو" (name split as یعنی کا)
+#   "ہے یونیک" -> "کی یونی" ("ہے" as کی, name as یونی)
+#   "... صبح سات بجے ..." -> "... سب ساتھ بجے ..." (صبح as سب)
+#   "مجھے یونیکا سے بات کرنی ہے" -> "مجھے یہنی کا سے بات کرنی ہے"
+# The fixes generalise to the classes: two-token name splits of the
+# shape ی?نی + کا (یونی/یعنی/یہنی کا), "کی" as a rendering of "ہے"
+# before a name-like token, and "سب" before an hour word as "صبح"
+# (alarm-context only).
+# ----------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "یعنی کا کو بلاو",
+        "یہنی کا کو بلاؤ",
+        "مجھے یہنی کا سے بات کرنی ہے",
+        "مجھے یعنی کا سے بات کر لی ہے",
+    ],
+)
+def test_fix4_split_name_variants_route_switch(text):
+    """Live sample 4: two-token name splits route to switch/unica."""
+    command = parse_voice_command(text)
+    assert command is not None
+    assert command.action == "switch_persona"
+    assert command.target == "unica"
+
+
+def test_fix4_ki_yuni_wakes():
+    """Live sample 4, utterance 2: "کی یونی" wakes ("کی" is Whisper's
+    rendering of "ہے"); "کی" + a non-name word does not."""
+    assert detect_wake_word("کی یونی") is True
+    assert detect_wake_word("کی یونی", armed=True) is True
+    assert detect_wake_word("کی بات ہے", armed=True) is False
+    assert strip_wake_word("کی یونی، الارم لگا دو") == "الارم لگا دو"
+
+
+def test_fix4_subh_as_sab_alarm_routes():
+    """Live sample 4, utterance 3: "آلرم لگا دو سب ساتھ بجے کام کے
+    لئے" (صبح as سب) routes to set_alarm, complete, 07:00, "کام"."""
+    command = parse_voice_command("آلرم لگا دو سب ساتھ بجے کام کے لئے")
+    assert command is not None
+    assert command.action == "set_alarm"
+    assert command.alarm.complete
+    assert command.alarm.hour_24 == 7
+    assert command.alarm.purpose == "کام"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "یعنی کا مطلب کیا ہے",
+        "سب سات بجے آئیں گے",
+    ],
+)
+def test_fix4_split_name_and_sab_are_not_commands(text):
+    """The new tolerances stay gated: a split name without the call
+    construction, and "سب" outside an alarm request, route nothing."""
+    assert parse_voice_command(text) is None

@@ -240,13 +240,13 @@ class VoiceSession:
         # wakes the session. Anything else is transcribed (the user
         # sees it) and ignored — no brain turn, no recording kept.
         if self._waiting_for_wake:
-            if not detect_wake_word(text):
+            if not detect_wake_word(text, armed=True):
                 events.append({"type": "state", "state": "waiting_for_wake"})
                 return events
             self._waiting_for_wake = False
             self.state = "listening"
             events.append({"type": "wake_word_detected", "persona": self.persona})
-            remainder = strip_wake_word(text)
+            remainder = strip_wake_word(text, armed=True)
             if not remainder:
                 # Only the wake word was spoken — prompt, don't answer
                 # an empty turn.

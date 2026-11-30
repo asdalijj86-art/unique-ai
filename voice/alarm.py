@@ -40,6 +40,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.orm import Session as SASession
 
 from memory.service import MemoryService
+from voice.normalize import normalize_transcript
 
 ALARM_TZ = ZoneInfo("Asia/Muscat")
 
@@ -57,6 +58,7 @@ _URDU_NUMBERS = {
     "چھ": 6,
     "سات": 7,
     "آٹھ": 8,
+    "اٹھ": 8,  # normalised form of "آٹھ" (آ -> ا, see voice/normalize.py)
     "نو": 9,
     "دس": 10,
     "گیارہ": 11,
@@ -75,6 +77,15 @@ _MINUTE_WORDS = {
     "پچاس": 50,
     "پچپن": 55,
 }
+
+# The alarm time word ("بجے") varies run to run in Whisper output —
+# "بجے" / "بجی" / "بڑھے" / "بڑھی" (live samples 2 and 3): consonant
+# confusion ج <-> ڑھ and final-letter confusion ے <-> ی. This class
+# accepts all four; it only ever matches in time position (right
+# after an hour word, or in "بج کر ... منٹ"), so a real "بڑھے"
+# elsewhere ("قیمتیں بڑھے") never matches it.
+_TIME_WORD_RE = r"ب(?:ج|ڑھ)[ےی]"
+_TIME_STEM_RE = r"ب(?:ج|ڑھ)"
 
 # Period words -> (earliest hour, latest hour) in 24h terms, used to
 # disambiguate a 12-hour clock reading. "صبح" is morning, "دوپہر"
@@ -159,10 +170,21 @@ def _extract_purpose(text: str) -> str:
             tail = segment[-1] if segment else cleaned.split(marker, 1)[0]
             tail = tail.replace(marker, "").strip(" ،,.!؟?").strip()
             # Drop any time words that share the segment.
-            tail = re.sub(r"\S+\s+بجے", "", tail).strip(" ،,.!؟?").strip()
-            tail = re.sub(r"\S+\s+بج\s+کر\s+\S+\s+منٹ", "", tail).strip(" ،,.!؟?").strip()
+            tail = re.sub(
+                r"\S+\s+" + _TIME_WORD_RE, "", tail
+            ).strip(" ،,.!؟?").strip()
+            tail = re.sub(
+                r"\S+\s+" + _TIME_STEM_RE + r"\s+کر\s+\S+\s+منٹ", "", tail
+            ).strip(" ،,.!؟?").strip()
             for period in _PERIODS:
                 tail = tail.replace(period, "").strip(" ،,.!؟?").strip()
+            # Whisper drops the commas, so the whole utterance can be
+            # one segment ("الارم لگا دو صبح سات بجے کام کے لیے") and
+            # the trigger phrase would otherwise survive into the
+            # purpose ("الارم لگا دو کام"). Strip it: the purpose is
+            # what is left after the trigger, the time and the period.
+            for trigger in _ALARM_TRIGGERS:
+                tail = tail.replace(trigger, "").strip(" ،,.!؟?").strip()
             return tail
     if "ke liye" in cleaned.lower():
         segment = [s for s in cleaned.split(",") if "ke liye" in s.lower()]
@@ -181,6 +203,24 @@ def _extract_purpose(text: str) -> str:
     return ""
 
 
+def _fix_subh_mangling(text: str) -> str:
+    """Whisper renders "صبح" as "سب" (drops ح, live sample 4: "سب ساتھ
+    بجے"). In an alarm request, a "سب" token immediately before an
+    hour word is that mangling — rewrite it to "صبح" so the period
+    resolves and the purpose comes out clean. Alarm-context ONLY:
+    in ordinary chat "سب سات بجے" can mean "everyone at 7", so this
+    never runs outside :func:`parse_alarm_text`."""
+    tokens = text.split()
+    out = []
+    for index, token in enumerate(tokens):
+        nxt = tokens[index + 1] if index + 1 < len(tokens) else ""
+        if token == "سب" and (nxt in _URDU_NUMBERS or nxt.isdigit()):
+            out.append("صبح")
+        else:
+            out.append(token)
+    return " ".join(out)
+
+
 def parse_alarm_text(text: str, now: datetime | None = None) -> AlarmParseResult:
     """Parse an alarm request ("الارم لگا دو، صبح سات بجے، کام کے لیے").
 
@@ -188,8 +228,12 @@ def parse_alarm_text(text: str, now: datetime | None = None) -> AlarmParseResult
     ``now`` is only used to decide nothing here — the fire time is
     computed by :func:`next_fire_time` — so it is accepted and ignored
     for callers that already hold a clock.
+
+    The text is normalised first (shared Whisper layer —
+    ``voice/normalize.py``): the live Whisper variant "آلرم لگا دو سبہ
+    ساتھ بجے کام کے لئے" parses exactly like the canonical request.
     """
-    raw = text or ""
+    raw = _fix_subh_mangling(normalize_transcript(text or ""))
     cleaned = _normalise_digits(raw)
     lowered = cleaned.lower()
     result = AlarmParseResult()
@@ -207,7 +251,9 @@ def parse_alarm_text(text: str, now: datetime | None = None) -> AlarmParseResult
             hour = None
     if hour is None:
         # "سات بج کر تیس منٹ" / "سات بج کر 30 منٹ"
-        m = re.search(r"(\S+)\s+بج\s+کر\s+(\S+)\s+منٹ", cleaned)
+        m = re.search(
+            r"(\S+)\s+" + _TIME_STEM_RE + r"\s+کر\s+(\S+)\s+منٹ", cleaned
+        )
         if m:
             hour = _hour_from_word(m.group(1))
             minute = _hour_from_word(m.group(2))
@@ -216,8 +262,12 @@ def parse_alarm_text(text: str, now: datetime | None = None) -> AlarmParseResult
             if hour is not None and not (0 <= hour <= 23 and 0 <= minute <= 59):
                 hour, minute = None, 0
     if hour is None:
-        # "سات بجے" / "7 بجے" / "7 o'clock" / bare "7"
-        m = re.search(r"(\S+)\s+بجے", cleaned)
+        # "سات بجے" / "7 بجے" / "7 o'clock" / bare "7". Whisper also
+        # renders "بجے" as "بڑھے" / "بجی" / "بڑھی" (live samples 2-3)
+        # — the normaliser rewrites it after "ساتھ", and the pattern
+        # accepts the whole class directly too, so a bare "سات بجی"
+        # still parses.
+        m = re.search(r"(\S+)\s+" + _TIME_WORD_RE, cleaned)
         if m:
             hour = _hour_from_word(m.group(1))
         if hour is None:
@@ -310,8 +360,11 @@ def wake_message(purpose: str, persona: str) -> str:
 
 
 def is_alarm_request(text: str) -> bool:
-    """True when the text is an alarm request (trigger phrase present)."""
-    lowered = _normalise_digits(text or "").lower()
+    """True when the text is an alarm request (trigger phrase present).
+
+    Normalised first, so the Whisper variant "آلرم لگا دو" counts.
+    """
+    lowered = _normalise_digits(normalize_transcript(text or "")).lower()
     return any(trigger in lowered for trigger in _ALARM_TRIGGERS)
 
 

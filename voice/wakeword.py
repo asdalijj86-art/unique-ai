@@ -14,6 +14,21 @@ answers once woken. This module is the local-first detection path:
   the contiguous words ``hey unique`` (Latin) or ``ہے یونیک`` (Urdu
   script, how Whisper usually renders the spoken phrase for an Urdu
   speaker).
+- Whisper also renders the phrase as bare Latin ``Unique`` (the "hey"
+  dropped entirely — measured live on Piper audio), and a second live
+  sample fused it to one token, "کیونی". While the session is
+  wake-armed, a bare single-token name-like utterance therefore wakes
+  it too — when armed and listening, a lone name-like token is
+  overwhelmingly likely to be the wake word, not a remark about
+  something unique. The guard stays real: the bare form wakes ONLY
+  while armed AND as the whole utterance — a name-like token inside
+  any longer sentence never wakes, armed or not, and unarmed a bare
+  name-like token still does nothing (see :func:`detect_wake_word`).
+  "Name-like" is the shared "یون"-core rule in
+  ``voice/normalize.py`` (:func:`is_name_like`).
+- Normalisation (``voice/normalize.py``) runs before matching, so
+  Whisper's orthographic variation ("یونکا", "آلرم", split names)
+  does not break detection.
 - The microphone is never opened by this module: listening happens only
   inside an open ``/ws/voice`` session the user started ("Start
   talking"), and the mic-off control stops it — with no socket there is
@@ -39,6 +54,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from voice.normalize import is_name_like, normalize_transcript
+
 # The fixed wake word (amendments §E decision 3). One phrase, both
 # assistants — never "Hey UNICA", never a per-persona phrase.
 WAKE_WORD = "Hey Unique"
@@ -57,8 +74,9 @@ _PUNCT_RE = re.compile(r"[^\w\s\u0600-\u06ff]", re.UNICODE)
 
 
 def _normalise(text: str) -> list[str]:
-    """Lower-case, strip punctuation/diacritics, split into tokens."""
-    text = unicodedata.normalize("NFKC", text or "")
+    """Normalise (shared Whisper layer) then lower-case, strip
+    punctuation/diacritics, split into tokens."""
+    text = unicodedata.normalize("NFKC", normalize_transcript(text or ""))
     text = text.lower()
     # Urdu punctuation lives inside the Arabic block, so the regex
     # below would keep it — strip it explicitly first.
@@ -68,13 +86,28 @@ def _normalise(text: str) -> list[str]:
     return [token for token in text.split() if token]
 
 
-def detect_wake_word(text: str) -> bool:
+def detect_wake_word(text: str, armed: bool = False) -> bool:
     """True when ``text`` contains the wake word as contiguous tokens.
 
     Leading or trailing words are fine ("Hey Unique, set an alarm"),
     and so is surrounding punctuation — but the phrase itself must be
     contiguous: "hey you, unique idea" does not match, and neither
     does either word alone.
+
+    The name slot is tolerant (``voice/normalize.py``): Whisper
+    mangles the name ("یونیک" -> "یونک" / "یونی", "ہے یونیک" fused
+    to one token "کیونی"), so "ہے" / "hey" followed by any name-like
+    token also wakes, and a bare name-like token wakes when armed.
+
+    ``armed`` is True only while the session is waiting for the wake
+    word. When armed, a bare single-token utterance — just "Unique"
+    (or "یونیک", or a mangling such as "کیونی") and nothing else —
+    also wakes: Whisper drops the "hey" and renders the phrase that
+    way (measured live on Piper audio, twice with different
+    manglings). The bare form never wakes unarmed, and a name-like
+    token inside any longer sentence never wakes, armed or not —
+    that is the false-trigger guard, and the T-11
+    background-conversation tests pin it.
     """
     tokens = _normalise(text)
     for sequence in _WAKE_SEQUENCES:
@@ -82,17 +115,27 @@ def detect_wake_word(text: str) -> bool:
         for start in range(len(tokens) - width + 1):
             if tuple(tokens[start : start + width]) == sequence:
                 return True
+    # "ہے" / "hey" / "کی" + a mangled name ("ہے کیونی", "کی یونی",
+    # "hey uniq"). "کی" is Whisper's rendering of "ہے" (live sample
+    # 4); the check only ever runs while the session is wake-armed.
+    for index in range(len(tokens) - 1):
+        if tokens[index] in ("ہے", "hey", "کی") and is_name_like(
+            tokens[index + 1]
+        ):
+            return True
+    if armed and len(tokens) == 1 and is_name_like(tokens[0]):
+        return True
     return False
 
 
-def strip_wake_word(text: str) -> str:
+def strip_wake_word(text: str, armed: bool = False) -> str:
     """Remove the first wake-word occurrence, returning the remainder.
 
     "Hey Unique, set an alarm" -> "set an alarm"; "Hey Unique" alone
     -> "". The remainder is the actual command/request; an empty
     remainder means the user only said the wake word, and the
     assistant should prompt for what they want instead of answering
-    an empty turn.
+    an empty turn. A bare armed name-like token likewise strips to "".
     """
     tokens = _normalise(text)
     for sequence in _WAKE_SEQUENCES:
@@ -101,6 +144,14 @@ def strip_wake_word(text: str) -> str:
             if tuple(tokens[start : start + width]) == sequence:
                 rest = tokens[:start] + tokens[start + width :]
                 return " ".join(rest).strip()
+    for index in range(len(tokens) - 1):
+        if tokens[index] in ("ہے", "hey", "کی") and is_name_like(
+            tokens[index + 1]
+        ):
+            rest = tokens[:index] + tokens[index + 2 :]
+            return " ".join(rest).strip()
+    if armed and len(tokens) == 1 and is_name_like(tokens[0]):
+        return ""
     return (text or "").strip()
 
 

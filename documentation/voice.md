@@ -190,6 +190,72 @@ on-device keyword-spotting model — detection is bounded by STT
 accuracy on the phrase, and live-mic accuracy (quiet/noise, T-11
 thresholds) can only be measured on the user's laptop.
 
+### Transcript normalisation + name tolerance (Phase 7 fix, 2026-11-30)
+
+Whisper (`base`) mangles the invented names and short Urdu words
+differently on every fresh synthesis — the same spoken utterance
+came back five different ways across five live samples (e.g.
+"یونیکا کو بلاؤ" as "یونکا کو بلو", "ایونی ککو بلا", "یونیکہ کو بلا",
+"یعنی کا کو بلاو"; "ہے یونیک" as "Unique", "کیونی", "کی یونی",
+"Hew unique"). Exact-substring matching therefore routed 0/4 live
+utterances while routing 23/23 with exact transcripts. The fix is a
+shared normalisation layer, `voice/normalize.py`, applied BEFORE
+wake-word and voice-command matching (and before alarm parsing,
+which re-parses the raw spoken text when saving):
+
+- Urdu orthographic variants: alef forms (آ/أ/إ -> ا), Arabic kaf
+  (ك -> ک), Arabic yeh (ي -> ی), alef maqsura (ى -> ی), teh marbuta
+  (ة/ۃ -> ہ). ئ is NOT rewritten globally — it is a real letter in
+  "چائے"/"جائے" — only the token "لئے" is unified to "لیے".
+- Whole-token Whisper confusions measured live: "آلرم"/"الرم" ->
+  "الارم", "یونکا" -> "یونیکا", "یونک" -> "یونیک", "سبہ" -> "صبح",
+  "ککو" -> "کو", "یونی کا" -> "یونیکا", "ساتھ بجے/بڑھے/بجی/بڑھی" ->
+  "سات بجے", "کو بلو/بلاو" -> "کو بلاؤ".
+- Name-slot tolerance: every observed mangling of the names keeps
+  the "یون" core, so a name-like token (`is_name_like`) counts in a
+  name slot — including two-token splits of the name ("یونی کا" /
+  "یعنی کا" / "یہنی کا", a 4-char ی?نی token + "کا"). The verb
+  construction is still required ("[name] کو بلاؤ/بلا", "[name] سے
+  بات کرنی ہے" — Whisper also renders it "بات کر لی ہے" / "بات کرنے
+  ہیں" — or "مجھے [name] سے بات کرنی ہے"), so a name-like word on
+  its own or in an unrelated sentence never routes. When the
+  mangling erases the difference between the two names ("ایونی",
+  "کیونی"), the call goes to Uniqa, the default assistant.
+- Bare "Unique" when armed: Whisper drops the "hey" and renders the
+  phrase as a lone "Unique" (or a fused "کیونی", or "کی یونی" —
+  "کی" is Whisper's rendering of "ہے"). While the session is
+  wake-armed, a bare single name-like token therefore wakes it; the
+  guard stays real — the bare form wakes ONLY while armed AND as the
+  whole utterance, and a name-like token inside any longer sentence
+  never wakes, armed or not.
+- Alarm time words: "بجے" varies as "بجی"/"بڑھے"/"بڑھی" (consonant
+  confusion ج <-> ڑھ, final-letter confusion ے <-> ی) — the parser
+  accepts the class (`_TIME_WORD_RE`) in time position only. "صبح"
+  rendered as "سب" is repaired to "صبح" when it stands immediately
+  before an hour word — alarm-context only, never in ordinary chat,
+  where "سب سات بجے" can mean "everyone at 7".
+
+All four verifier utterances route in regression tests by name
+(`tests/test_phase7_voice_wake_alarm.py`, `test_fix_*` /
+`test_fix2_*` / `test_fix3_*` / `test_fix4_*`), and the false-trigger
+guard is pinned by transcript-level negatives. **Live honesty:** the
+fix lifts live routing a lot but does NOT make it 4/4 on every fresh
+sample — five independent live re-probes (real Piper -> Whisper,
+real server, throwaway DB) measured 0/4, 3/4, 3/4, 0/4, 0/4
+(6/20 utterances). The misses were all fresh Whisper manglings
+("ساتب بجے" — the hour word itself garbled; "اللرم" — the alarm
+trigger garbled; "کبلاو" — the verb fused into one token; "Hew
+unique"), including one transcript that lost the hour entirely
+("سب سب بجقام"), which no matching rule can recover. Routing logic
+is proven; the live ceiling is Whisper `base` transcription
+variance on short Urdu utterances. The remaining levers are a larger
+STT model (`small` — more accurate, slower, ~500 MB; needs a product
+decision, the default stays `base`) or the real Edge TTS voice on a
+normal network (clearer audio transcribes better). An utterance that
+does not route is never lost silently: it goes to the brain as chat,
+and an unparseable alarm is answered with the clarification question
+instead of being saved wrong.
+
 ### Alarms (v3 §9)
 
 Voice command "الارم لگا دو" + time + purpose (`voice/alarm.py`,
@@ -226,6 +292,11 @@ second, chatted reply. A name merely mentioned mid-sentence ("Tell
 UNICA I said hello") is not a command. Studios and Study Studio are
 Phase 8 screens — the router still returns the action, and the PWA
 shows the honest "comes in Phase 8" note instead of faking a screen.
+All matching runs on the normalised transcript (see the
+normalisation section under Wake word above) — the canonical
+phrasings and Whisper's variants of them route identically, and an
+unrecognised utterance falls through to the brain instead of
+erroring.
 
 ### Barge-in hardening (T-13)
 
@@ -253,6 +324,16 @@ as down (Piper with no models on disk reports unavailable with the
 reason). No feature is ever shown as working offline unless it is
 listed as available. Offline TTS/STT need their models downloaded once
 first (~65 MB per Piper voice, ~145 MB Whisper `base`).
+
+Whisper's leg, precisely: its `available` comes from
+`voice/stt.py` `describe()` — it is `false` exactly when a model load
+was attempted and failed (`load_error` set), and the note carries the
+error. Before the first transcription in a fresh process the model is
+not loaded yet, and the note says so ("not loaded yet in this process
+— the first transcription loads it") instead of claiming a loaded
+model. (Before the 2026-11-30 fix this row was a hardcoded `True` —
+the doc's "from live provider state" claim was untrue for this leg;
+it is true now.)
 
 ## Speed / volume / pitch
 
@@ -315,13 +396,17 @@ connection** — and that is the appropriate choice here:
   No mic/speakers here. The socket flow is proven with pre-recorded
   Piper audio fed frame-by-frame (`scripts/verify_voice.py`); live
   mic + playback needs the user's laptop.
-- **Live wake-word accuracy — UNTESTED in this VM (Phase 7).** The
-  detection path is built and tested on transcripts (T-11 logic:
-  exact-phrase matching, no false triggers on background sentences,
-  mic-off respected) — but the T-11 thresholds (≥90% quiet, ≥75%
-  noise, ≤1 false trigger in 10 minutes of background conversation)
-  need a real microphone and a real room, i.e. the user's laptop.
-  No live accuracy is claimed here.
+- **Live wake-word accuracy — MEASURED in this VM (Phase 7 fix,
+  2026-11-30), still UNTESTED on a real mic.** The detection path is
+  built and tested on transcripts (T-11 logic: exact-phrase matching,
+  no false triggers on background sentences, mic-off respected) — and
+  five live Piper -> Whisper samples measured end-to-end routing of
+  the four probe utterances at 0/4, 3/4, 3/4, 0/4, 0/4 (see the
+  normalisation section above for the transcripts and the cause:
+  Whisper `base` variance, not routing logic). The T-11 thresholds
+  (≥90% quiet, ≥75% noise, ≤1 false trigger in 10 minutes of
+  background conversation) still need a real microphone and a real
+  room, i.e. the user's laptop. No live accuracy is claimed here.
 - **Live alarm firing on a real laptop — UNTESTED here.** The
   set/fire/dismiss cycle is tested end-to-end against the API with a
   backdated alarm, and the PWA polling loop is real code — but an
@@ -357,6 +442,10 @@ connection** — and that is the appropriate choice here:
   wake-word config, offline matrix in the status).
 - `voice/wakeword.py` — Phase 7 (v3 §8): "Hey Unique" detection +
   config (preferences `voice.wake_word.*`).
+- `voice/normalize.py` — Phase 7 fix (2026-11-30): the shared
+  transcript-normalisation layer (orthographic variants, measured
+  Whisper confusions, name-like matching) used by the wake word,
+  voice commands and alarm parsing.
 - `voice/alarm.py` — Phase 7 (v3 §9): Urdu/English alarm parsing,
   `AlarmService` (CRUD + due + idempotent fire), `Alarm` model in
   `database/models.py` (arrives via idempotent `create_all` in

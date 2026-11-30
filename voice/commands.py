@@ -27,6 +27,14 @@ Commands (Urdu + English, both assistants):
 A command is a whole-utterance match (leading/trailing words allowed);
 a name merely mentioned mid-sentence ("Tell UNICA I said hello") is
 NOT a command — same rule as text-chat name-invocation.
+
+Normalisation: the raw Whisper transcript is passed through the
+shared layer (``voice/normalize.py``) BEFORE any matching, so the
+systematic Whisper variants route — "یونکا کو بلو" (for "یونیکا کو
+بلاؤ"), "مجھے یونی کا سے بات کرنی ہے" (for "مجھے یونیکا سے بات کرنی
+ہے"), "آلرم لگا دو سبہ ساتھ بجے کام کے لئے" (for the canonical alarm
+request). The alarm parse itself (``voice/alarm.py``) normalises too,
+because the API layer re-parses the raw spoken text when saving.
 """
 
 from __future__ import annotations
@@ -35,6 +43,11 @@ import re
 from dataclasses import dataclass
 
 from voice.alarm import is_alarm_request, parse_alarm_text
+from voice.normalize import (
+    is_name_like,
+    normalize_transcript,
+    persona_for_name_token,
+)
 
 # Studio / panel targets the PWA knows (studios are Phase 8 screens).
 _STUDIO_TARGETS = {
@@ -79,9 +92,98 @@ def _contains_open_word(text: str) -> bool:
     return any(word in lowered for word in _OPEN_WORDS)
 
 
+def _name_unit_at(tokens: list[str], index: int) -> tuple[int, str] | None:
+    """A name in ``tokens`` at ``index``: returns ``(length, persona)``
+    or None. Two shapes:
+
+    - a single name-like token (:func:`voice.normalize.is_name_like`)
+      — "یونیکا", "یونیک", "یونکا", "ایونی", "کیونی", ...;
+    - a two-token SPLIT of the name — "یونی کا" / "یعنی کا" / "یہنی کا"
+      (live samples 1-4): a 4-char token of the shape ی?نی followed
+      by "کا". Splits are of یونیکا, so they mean "unica". A split
+      only counts as a name inside a full call construction (checked
+      by the caller) — "یعنی کا مطلب" on its own is not a command.
+    """
+    if index >= len(tokens):
+        return None
+    if index + 1 < len(tokens) and tokens[index + 1] == "کا":
+        token = tokens[index]
+        if (
+            len(token) == 4
+            and token.startswith("ی")
+            and token.endswith("نی")
+        ):
+            return (2, "unica")
+    if is_name_like(tokens[index]):
+        return (1, persona_for_name_token(tokens[index]))
+    return None
+
+
+def _fuzzy_switch_command(text: str) -> VoiceCommand | None:
+    """Whisper-tolerant switch fallback (live samples 2-4).
+
+    The exact patterns above already cover the canonical phrasings;
+    this covers the variance class: a name unit
+    (:func:`_name_unit_at` — a name-like token, or a two-token split
+    of the name) in a full call construction — "[name] کو بلاؤ"
+    (Whisper also renders the verb "بلا", and "کو" doubled as "ککو",
+    both normalised first), "[name] سے بات کرنی ہے" (Whisper also
+    splits کرنی as "کر لی"), or "مجھے [name] سے بات کرنی ہے". The
+    verb construction is required — a name unit on its own or in an
+    unrelated sentence ("یونان جانا ہے", "یعنی کا مطلب کیا ہے") is
+    NOT a command.
+    """
+    tokens = [token.strip(" ،,.!؟?") for token in (text or "").split()]
+    tokens = [token for token in tokens if token]
+    for index, token in enumerate(tokens):
+        # "مجھے [name] سے بات کرنی ہے" / "... بات کر لی ہے"
+        if token == "مجھے":
+            unit = _name_unit_at(tokens, index + 1)
+            if unit is not None:
+                length, target = unit
+                rest = tokens[index + 1 + length :]
+                if rest[:4] == ["سے", "بات", "کرنی", "ہے"] or rest[:5] == [
+                    "سے",
+                    "بات",
+                    "کر",
+                    "لی",
+                    "ہے",
+                ]:
+                    return VoiceCommand(
+                        action="switch_persona", target=target
+                    )
+        unit = _name_unit_at(tokens, index)
+        if unit is None:
+            continue
+        length, target = unit
+        rest = tokens[index + length :]
+        # "[name] کو بلاؤ" / "[name] کو بلا"
+        if (
+            len(rest) >= 2
+            and rest[0] == "کو"
+            and rest[1] in ("بلاؤ", "بلا")
+        ):
+            return VoiceCommand(action="switch_persona", target=target)
+        # "[name] سے بات کرنی ہے" / "[name] سے بات کر لی ہے"
+        if rest[:4] == ["سے", "بات", "کرنی", "ہے"] or rest[:5] == [
+            "سے",
+            "بات",
+            "کر",
+            "لی",
+            "ہے",
+        ]:
+            return VoiceCommand(action="switch_persona", target=target)
+    return None
+
+
 def parse_voice_command(text: str) -> VoiceCommand | None:
-    """Parse ``text`` into a command, or None (ordinary conversation)."""
-    raw = (text or "").strip()
+    """Parse ``text`` into a command, or None (ordinary conversation).
+
+    The transcript is normalised first (shared Whisper layer —
+    ``voice/normalize.py``), so systematic transcription variants
+    route exactly like the canonical phrasing.
+    """
+    raw = normalize_transcript(text or "").strip()
     if not raw:
         return None
     lowered = raw.lower()
@@ -120,6 +222,14 @@ def parse_voice_command(text: str) -> VoiceCommand | None:
         # the Phase 4 text rule, applied to voice.
         if lowered.strip(" ،,.!؟?") in (latin, urdu):
             return VoiceCommand(action="switch_persona", target=name)
+
+    # -- switch persona, Whisper-tolerant fallback ----------------------
+    # Live sample 2 ("ایونی ککو بلا", "مجھے یونی کا سے بات کر لی ہے"):
+    # the name slot tolerates Whisper's manglings, the verb
+    # construction still has to match in full.
+    fuzzy = _fuzzy_switch_command(raw)
+    if fuzzy is not None:
+        return fuzzy
 
     # -- search: "تلاش کرو X" / "search for X" / "X تلاش کرو" ---------
     m = re.search(r"(?:تلاش کرو|search(?: for)?|ڈھونڈو)\s+(.+)$", raw, re.IGNORECASE)

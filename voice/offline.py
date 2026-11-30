@@ -12,12 +12,18 @@ models cached on disk? Whisper model loaded? Gemini key configured?).
 The PWA combines it with ``navigator.onLine`` and shows the honest
 offline state. A leg that is down is shown as down: Piper with no
 models on disk reports ``available: false`` with the reason, and
-Whisper reports its real load error — nothing is ever faked.
+Whisper reports its real load state from ``voice.stt.describe()`` —
+``available`` is False exactly when a load was attempted and failed
+(``load_error`` set); before the first transcription in a fresh
+process the model is not loaded yet, and the matrix says so in the
+note instead of claiming a loaded model. Nothing is ever faked.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+
+from voice.stt import describe as describe_stt
 
 if TYPE_CHECKING:
     from voice.service import VoiceService
@@ -32,6 +38,34 @@ def describe_offline(voice_service: VoiceService | None = None) -> dict:
     edge = providers.get("edge-tts", {})
 
     piper_ok = bool(piper.get("configured"))
+    # Whisper leg, from live leg state (voice/stt.py describe()):
+    # available unless a load was attempted and failed. ``loaded`` is
+    # True only once a transcription has actually loaded the model in
+    # this process, so a fresh process reports "not loaded yet" in the
+    # note — the first transcription loads it (one-time ~145 MB
+    # download, needs the network once). A failed load is never
+    # reported as available: that was the old hardcoded True.
+    stt_info = describe_stt(service.stt.model_name)
+    whisper_error = stt_info.get("load_error")
+    whisper_loaded = bool(stt_info.get("loaded"))
+    whisper_ok = whisper_error is None
+    if whisper_error:
+        whisper_note = (
+            "Whisper model could not be loaded: "
+            f"{whisper_error} — transcription is unavailable until "
+            "the model loads."
+        )
+    elif whisper_loaded:
+        whisper_note = (
+            "Local faster-whisper model, loaded in this process; "
+            "transcribes with no network."
+        )
+    else:
+        whisper_note = (
+            "Local faster-whisper model; not loaded yet in this "
+            "process — the first transcription loads it (downloads "
+            "~145 MB once, needs the network once)."
+        )
     return {
         "offline_available": [
             {
@@ -50,12 +84,8 @@ def describe_offline(voice_service: VoiceService | None = None) -> dict:
             {
                 "name": "whisper-stt",
                 "label": "Whisper STT (local transcription)",
-                "available": True,
-                "note": (
-                    "Local faster-whisper model; transcribes with no "
-                    "network once downloaded (~145 MB, base). First use "
-                    "downloads it and needs the network once."
-                ),
+                "available": whisper_ok,
+                "note": whisper_note,
             },
             {
                 "name": "alarm",
