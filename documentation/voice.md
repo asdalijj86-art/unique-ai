@@ -287,18 +287,41 @@ U4 4/5. U3 was the weak link: its trigger appeared once more as
 "اللرم" and its period twice as "سبھا" (unrecognised, so the alarm
 asked "صبح یا شام؟"). Round 2 of the fix adds "اللرم" to the token
 fixes and extends the alarm-context صبح repair to "سبھا", "صبا",
-"صب", "صبہ" before an hour word; on the observed post-fix
-transcripts U3 would then be 5/5. The first `small` transcription
+"صب", "صبہ" before an hour word. On the observed post-fix
+transcripts U3 would then have been 5/5 — but the second
+measurement (small5fix2 below) scored U3 2/5 anyway, on three
+new failure modes, so that prediction did not hold. The first `small` transcription
 of a round can take minutes under CPU contention (6 min in R1
 while a bulk OCR job held the VM) — the probe now disables its own
 keepalive pings and waits 300s for U1. The remaining levers are
 the real Edge TTS voice on a normal network (clearer audio
 transcribes better; Edge is refused with 403 in this VM, so it
-needs his laptop) or a real-mic test on his laptop. `medium` was
-NOT measured: its 1.5 GB download stalled twice in this VM, and
-at ~2x `small`'s latency it is a poor voice model anyway. An
-utterance that does not route is never lost silently: it goes to
-the brain as chat, and an unparseable alarm is answered
+needs his laptop) or a real-mic test on his laptop.
+
+**Second post-fix measurement, same day (small5fix2, 5 fresh
+rounds):** 3/4, 2/4, 3/4, 2/4, 3/4 — **13/20 = 65%** (fix1's
+15/20 = 75%). The round-2 fixes held on their targets: the سبھا
+transcript that failed twice before now creates (3/3 appearances
+resolve the period), and اللرم did not reappear (unit-covered).
+But fresh syntheses invented new variants each round — U1 as
+"ینیکہ" (و dropped, no "یون" core), U2 as "ہی اونیک" and "He, you
+need" (یونیک heard as English), U3 with the hour word lost
+entirely, with the purpose marker fused ("کام کیلئے", purpose
+unparseable), and once with a corrupted purpose ("ت بو   کام" —
+created, with nonsense in the wake message; the strict probe
+rightly fails it, and it is the one case where something was
+saved wrong — in a throwaway probe DB, never a real alarm).
+Per utterance: U1 4/5, U2 3/5, U3 2/5, U4 4/5. The score wanders
+65–75% as new variants rotate in: the bounded-rule approach has
+reached its ceiling, and no third iteration is warranted — each
+fresh round invents variants no listed set can pre-cover. The
+>=90% bar now needs clearer audio (Edge TTS on a normal network,
+or a real mic on his laptop), not more rules.
+
+`medium` was NOT measured: its 1.5 GB download stalled twice in
+this VM, and at ~2x `small`'s latency it is a poor voice model
+anyway. An utterance that does not route is never lost silently:
+it goes to the brain as chat, and an unparseable alarm is answered
 with the clarification question instead of being saved wrong.
 
 ### Alarms (v3 §9)
