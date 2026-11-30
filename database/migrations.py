@@ -13,6 +13,14 @@ Versions:
 - v2 — Phase 2 cloud base: per-device session columns, the sync
   change-history + offline-queue tables, and the account-deletion
   request table (user decision 1 + 2).
+
+Tables added by later phases (Phase 7 ``alarms``, v3 §9) need NO new
+version: ``apply_migrations`` ends with an unconditional idempotent
+``create_all``, which creates a missing table on an already-migrated
+database without touching existing tables. The version only tracks
+column-level steps. (Bumping the version would break the pinned
+``schema_version == 2`` assertions in the Phase 2/3 tests, which may
+not be modified — so the version stays 2 by design, recorded here.)
 """
 
 from __future__ import annotations
@@ -149,4 +157,9 @@ def apply_migrations(engine) -> int:
                 _ensure_column(conn, engine.dialect.name, "sessions", column, ddl_type)
             _record_version(conn, 2)
             current = 2
+    # Phase 7 (v3 §9): tables added after v2 (``alarms``) are picked up
+    # by an unconditional idempotent create_all — a missing table is
+    # created, existing tables are untouched. See the module docstring
+    # for why the version stays 2.
+    Base.metadata.create_all(bind=engine)
     return current
