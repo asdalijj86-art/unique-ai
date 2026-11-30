@@ -16,14 +16,21 @@ answers once woken. This module is the local-first detection path:
   speaker).
 - Whisper also renders the phrase as bare Latin ``Unique`` (the "hey"
   dropped entirely — measured live on Piper audio), and a second live
-  sample fused it to one token, "کیونی". While the session is
-  wake-armed, a bare single-token name-like utterance therefore wakes
-  it too — when armed and listening, a lone name-like token is
-  overwhelmingly likely to be the wake word, not a remark about
-  something unique. The guard stays real: the bare form wakes ONLY
-  while armed AND as the whole utterance — a name-like token inside
-  any longer sentence never wakes, armed or not, and unarmed a bare
-  name-like token still does nothing (see :func:`detect_wake_word`).
+  sample fused it to one token, "کیونی". A third rendering, measured
+  with Whisper ``small`` (voice-routing fix, 2026-11-30), is the
+  English homophone "He unique" (3/3 valid live rounds, and once with
+  ``base`` on identical audio) and the Urdu "ہی یونی" (final ے
+  confused for ی). The Hey-word slot therefore accepts "ہے" / "hey" /
+  "کی" / "he" / "ہی" before a name-like token — the exposure is a
+  background "ہی یونیکا" while wake-armed, which only prompts.
+  While the session is wake-armed, a bare single-token name-like
+  utterance therefore wakes it too — when armed and listening, a lone
+  name-like token is overwhelmingly likely to be the wake word, not a
+  remark about something unique. The guard stays real: the bare form
+  wakes ONLY while armed AND as the whole utterance — a name-like
+  token inside any longer sentence never wakes, armed or not, and
+  unarmed a bare name-like token still does nothing (see
+  :func:`detect_wake_word`).
   "Name-like" is the shared "یون"-core rule in
   ``voice/normalize.py`` (:func:`is_name_like`).
 - Normalisation (``voice/normalize.py``) runs before matching, so
@@ -117,9 +124,18 @@ def detect_wake_word(text: str, armed: bool = False) -> bool:
                 return True
     # "ہے" / "hey" / "کی" + a mangled name ("ہے کیونی", "کی یونی",
     # "hey uniq"). "کی" is Whisper's rendering of "ہے" (live sample
-    # 4); the check only ever runs while the session is wake-armed.
+    # 4). "he" is Whisper's rendering of "Hey" — the Hey/He homophone
+    # (voice-routing fix, 2026-11-30: "He unique" on 3/3 valid live
+    # rounds with Whisper `small`, and once with `base` on identical
+    # audio). "ہی" is Whisper's rendering of "ہے" with the final
+    # ے confused for ی (same comparison, `small`: "ہی یونی"). Both
+    # only ever run immediately before a name-like token, so "he" /
+    # "ہی" alone never wakes; the exposure is a background "ہی یونیکا"
+    # while wake-armed, which only prompts (see the T-11 note in
+    # documentation/voice.md). The check only ever runs while the
+    # session is wake-armed.
     for index in range(len(tokens) - 1):
-        if tokens[index] in ("ہے", "hey", "کی") and is_name_like(
+        if tokens[index] in ("ہے", "hey", "کی", "he", "ہی") and is_name_like(
             tokens[index + 1]
         ):
             return True
@@ -145,7 +161,7 @@ def strip_wake_word(text: str, armed: bool = False) -> str:
                 rest = tokens[:start] + tokens[start + width :]
                 return " ".join(rest).strip()
     for index in range(len(tokens) - 1):
-        if tokens[index] in ("ہے", "hey", "کی") and is_name_like(
+        if tokens[index] in ("ہے", "hey", "کی", "he", "ہی") and is_name_like(
             tokens[index + 1]
         ):
             rest = tokens[:index] + tokens[index + 2 :]

@@ -12,7 +12,7 @@ can speak, the API answers 502 naming the providers and the reasons.
 | Primary TTS | Edge TTS (`ur-PK-AsadNeural` male, `ur-PK-UzmaNeural` female) | No | MP3 24 kHz | Free Microsoft neural voices. Streaming WebSocket. |
 | Fallback TTS | Gemini TTS (`Salman` male, `Sulafat` female) | `GEMINI_API_KEY` | MP3 | Only attempted when the key is set; otherwise the chain reports "fallback unavailable: no API key". Live calls UNTESTED (no key in this VM). |
 | Local fallback TTS | Piper TTS (`ur_PK-fasih-medium` male, `ur_PK-aegis_female-medium` female) | No | WAV 22050 Hz | Offline ONNX voices, downloaded once from Hugging Face (~65 MB each) into `UNIQUE_AI_PIPER_VOICE_DIR` (default `~/.cache/unique-ai/piper-voices`). |
-| STT | faster-whisper, model `base` (env `UNIQUE_AI_WHISPER_MODEL`) | No | — | Local CPU Whisper, ~145 MB download on first use. No audio leaves the machine. |
+| STT | faster-whisper, model `base` (env `UNIQUE_AI_WHISPER_MODEL`) | No | — | Local CPU Whisper, ~145 MB download on first use. No audio leaves the machine. `small` (~500 MB) is more accurate — measured live 2026-11-30 (see below) — select it with the env var. The shipped default stays `base`: an old test pins it (`tests/test_voice.py::test_voice_status_owner_payload`); switching the default needs that one assertion updated first. |
 | VAD | Energy-based (RMS, adaptive noise floor) | No | 16 kHz PCM, 20 ms frames | No extra dependency. |
 
 The chain is Edge → Gemini (if key) → Piper. On a normal network
@@ -208,9 +208,10 @@ which re-parses the raw spoken text when saving):
   (ة/ۃ -> ہ). ئ is NOT rewritten globally — it is a real letter in
   "چائے"/"جائے" — only the token "لئے" is unified to "لیے".
 - Whole-token Whisper confusions measured live: "آلرم"/"الرم" ->
-  "الارم", "یونکا" -> "یونیکا", "یونک" -> "یونیک", "سبہ" -> "صبح",
-  "ککو" -> "کو", "یونی کا" -> "یونیکا", "ساتھ بجے/بڑھے/بجی/بڑھی" ->
-  "سات بجے", "کو بلو/بلاو" -> "کو بلاؤ".
+  "الارم", "علرم" -> "الارم" (Whisper `small`, 3/3 valid live
+  rounds, 2026-11-30), "یونکا" -> "یونیکا", "یونک" -> "یونیک",
+  "سبہ" -> "صبح", "ککو" -> "کو", "یونی کا" -> "یونیکا", "ساتھ
+  بجے/بڑھے/بجی/بڑھی" -> "سات بجے", "کو بلو/بلاو" -> "کو بلاؤ".
 - Name-slot tolerance: every observed mangling of the names keeps
   the "یون" core, so a name-like token (`is_name_like`) counts in a
   name slot — including two-token splits of the name ("یونی کا" /
@@ -223,11 +224,16 @@ which re-parses the raw spoken text when saving):
   "کیونی"), the call goes to Uniqa, the default assistant.
 - Bare "Unique" when armed: Whisper drops the "hey" and renders the
   phrase as a lone "Unique" (or a fused "کیونی", or "کی یونی" —
-  "کی" is Whisper's rendering of "ہے"). While the session is
-  wake-armed, a bare single name-like token therefore wakes it; the
-  guard stays real — the bare form wakes ONLY while armed AND as the
-  whole utterance, and a name-like token inside any longer sentence
-  never wakes, armed or not.
+  "کی" is Whisper's rendering of "ہے"). With Whisper `small` the
+  phrase also comes back as English "He unique" (Hey/He homophone,
+  3/3 valid live rounds) and as Urdu "ہی یونی" — so the Hey-word
+  slot accepts "ہے" / "hey" / "کی" / "he" / "ہی" before a name-like
+  token (voice-routing fix, 2026-11-30; the exposure is a background
+  "ہی یونیکا" while wake-armed, which only prompts). While the
+  session is wake-armed, a bare single name-like token therefore
+  wakes it; the guard stays real — the bare form wakes ONLY while
+  armed AND as the whole utterance, and a name-like token inside any
+  longer sentence never wakes, armed or not.
 - Alarm time words: "بجے" varies as "بجی"/"بڑھے"/"بڑھی" (consonant
   confusion ج <-> ڑھ, final-letter confusion ے <-> ی) — the parser
   accepts the class (`_TIME_WORD_RE`) in time position only. "صبح"
@@ -248,13 +254,35 @@ trigger garbled; "کبلاو" — the verb fused into one token; "Hew
 unique"), including one transcript that lost the hour entirely
 ("سب سب بجقام"), which no matching rule can recover. Routing logic
 is proven; the live ceiling is Whisper `base` transcription
-variance on short Urdu utterances. The remaining levers are a larger
-STT model (`small` — more accurate, slower, ~500 MB; needs a product
-decision, the default stays `base`) or the real Edge TTS voice on a
-normal network (clearer audio transcribes better). An utterance that
-does not route is never lost silently: it goes to the brain as chat,
-and an unparseable alarm is answered with the clarification question
-instead of being saved wrong.
+variance on short Urdu utterances.
+
+**Whisper `small`, measured 2026-11-30 (voice-routing fix):** the
+same 5-round measurement with `small` (env
+`UNIQUE_AI_WHISPER_MODEL=small`, fresh server + fresh DB per round)
+scored 2/4, INVALID, INVALID, 2/4, 1/4 — 5/12 on the valid rounds.
+The two INVALID rounds died on the WS keepalive (1011) while the
+first transcription loaded the 500 MB model under CPU contention —
+a harness failure, not a transcription failure; the runner now
+launches the probe server with `--ws-ping-interval 120
+--ws-ping-timeout 120` and counts such rounds invalid, never 0/4.
+`small` is better than `base` (42% vs 30% on valid rounds) but does
+NOT reach the >=90% bar either: its systematic failures are the
+wake phrase as "He unique" (3/3 valid rounds) and the alarm trigger
+as "علرم" (3/3), both fixed by the bounded rules above (tests in
+`tests/test_voice_routing_fix.py`), plus one-off single-letter
+manglings ("نگا" for "لگا", "باک" for "بات") that no bounded rule
+set converges on. The alarm hour word ("سات" lost or garbled on
+every live U3 sample under both models) is the remaining systematic
+blocker. With the fixes the expected live score is ~3/4 per round
+(U3 degrades to a clarification question instead of silence). The
+remaining levers are the real Edge TTS voice on a normal network
+(clearer audio transcribes better; Edge is refused with 403 in
+this VM, so it needs his laptop) or a real-mic test on his laptop.
+`medium` was NOT measured: its 1.5 GB download stalled twice in
+this VM, and at ~2x `small`'s latency it is a poor voice model
+anyway. An utterance that does not route is never lost silently:
+it goes to the brain as chat, and an unparseable alarm is answered
+with the clarification question instead of being saved wrong.
 
 ### Alarms (v3 §9)
 
@@ -324,7 +352,8 @@ TTS, web search, cloud sync, integrations. A leg that is down is shown
 as down (Piper with no models on disk reports unavailable with the
 reason). No feature is ever shown as working offline unless it is
 listed as available. Offline TTS/STT need their models downloaded once
-first (~65 MB per Piper voice, ~145 MB Whisper `base`).
+first (~65 MB per Piper voice, ~145 MB Whisper `base`, ~500 MB
+Whisper `small`).
 
 Whisper's leg, precisely: its `available` comes from
 `voice/stt.py` `describe()` — it is `false` exactly when a model load
@@ -404,7 +433,13 @@ connection** — and that is the appropriate choice here:
   five live Piper -> Whisper samples measured end-to-end routing of
   the four probe utterances at 0/4, 3/4, 3/4, 0/4, 0/4 (see the
   normalisation section above for the transcripts and the cause:
-  Whisper `base` variance, not routing logic). The T-11 thresholds
+  Whisper `base` variance, not routing logic). Whisper `small`
+  measured the same way on 2026-11-30 scored 2/4, INVALID, INVALID,
+  2/4, 1/4 (5/12 on the valid rounds; the two INVALID rounds are
+  keepalive deaths while the first transcription loaded the model,
+  not transcription failures) — better, still short of the bar, and
+  the bounded fixes for its two systematic failures ("He unique",
+  "علرم") are in `tests/test_voice_routing_fix.py`. The T-11 thresholds
   (≥90% quiet, ≥75% noise, ≤1 false trigger in 10 minutes of
   background conversation) still need a real microphone and a real
   room, i.e. the user's laptop. No live accuracy is claimed here.
@@ -422,7 +457,13 @@ connection** — and that is the appropriate choice here:
   heavily accented (use the Edge voices for English on a normal
   network).
 - Whisper `base` on CPU takes ~2–4 s per short utterance here;
-  conversation has a noticeable but usable pause.
+  conversation has a noticeable but usable pause. Whisper `small`
+  is ~5x slower on CPU here (measured 2026-11-30 on identical
+  Piper clips, under contention: `base` 4–8 s per clip steady-state,
+  `small` 27–41 s; first load of the 500 MB model adds ~20–30 s to
+  the first turn) — the price of its better accuracy, and the
+  reason a slow first turn can outlast the default 20 s WS
+  keepalive (see the normalisation section).
 - `av` is pinned to `14.2.0`: `av` 19 removed the `metadata_errors`
   keyword `faster-whisper` 1.2.1 passes to `av.open`, and 14.4.0
   has no cp312 wheel in this environment (build from source fails).
