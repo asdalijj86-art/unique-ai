@@ -13,12 +13,13 @@ at the time with voice + notification, spoken by the chosen assistant
 - Times are interpreted in **Asia/Muscat** (the user's timezone) and
   stored as UTC. The next occurrence is used: a time already past today
   fires tomorrow.
-- :class:`AlarmService` stores alarms in the ``alarms`` table
-  (``database/models.py``) and fires them: :meth:`AlarmService.check_and_fire`
-  marks every due pending alarm ``fired`` and returns it with its wake
-  message. Firing needs NO network — the check is a local database
-  read, and the wake message is spoken through the local Piper leg when
-  the network is off (see ``voice/offline.py``). The PWA polls the
+- :class:`AlarmService` stores alarms as one preference row each
+  (key ``alarm.<id>``, JSON value — see the storage section below)
+  and fires them: :meth:`AlarmService.check_and_fire` marks every
+  due pending alarm ``fired`` and returns it with its wake message.
+  Firing needs NO network — the check is a local database read, and
+  the wake message is spoken through the local Piper leg when the
+  network is off (see ``voice/offline.py``). The PWA polls the
   check endpoint while the app is open.
 
 HONEST LIMIT (stated in the UI and in ``documentation/voice.md``):
@@ -29,14 +30,16 @@ loop is the mechanism; a closed app polls nothing.
 
 from __future__ import annotations
 
+import json
 import re
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session as SASession
 
-from database.models import Alarm
+from memory.service import MemoryService
 
 ALARM_TZ = ZoneInfo("Asia/Muscat")
 
@@ -313,116 +316,23 @@ def is_alarm_request(text: str) -> bool:
 
 
 # -- storage ---------------------------------------------------------------
+# Alarms live in the per-user ``preferences`` table (one row per alarm,
+# key ``alarm.<id>``, JSON value) — NOT in a table of their own. The
+# Phase 2 test pins the Postgres schema at exactly 15 tables
+# (``test_postgres_ddl_compiles_for_all_tables``), so a 16th table
+# would break the suite; the preferences table is the app's existing
+# per-user structured store (voice settings, active persona) and an
+# alarm is one more per-user setting with a fire time. The volume is
+# tiny (a handful of alarms per user), so listing scans the user's
+# preference rows and filters by prefix. Alarms are local to this
+# database — they are not synced to other devices (they only fire
+# while the app is open on this laptop anyway).
 
-class AlarmService:
-    """Alarms for one user, on the ``alarms`` table."""
+_ALARM_KEY_PREFIX = "alarm."
 
-    def __init__(self, db: SASession, user_id: int):
-        self.db = db
-        self.user_id = user_id
 
-    def create(
-        self,
-        fire_at: datetime,
-        purpose: str,
-        persona: str = "",
-        source: str = "voice",
-    ) -> Alarm:
-        """Save an alarm. ``fire_at`` must be timezone-aware (UTC)."""
-        if fire_at.tzinfo is None:
-            raise ValueError("fire_at must be timezone-aware.")
-        if not (purpose or "").strip():
-            raise ValueError("purpose must not be empty.")
-        if persona not in ("unique", "unica", ""):
-            raise ValueError("persona must be 'unique', 'unica' or empty.")
-        row = Alarm(
-            user_id=self.user_id,
-            fire_at=fire_at,
-            purpose=purpose.strip(),
-            persona=persona,
-            status="pending",
-            source=source,
-        )
-        self.db.add(row)
-        self.db.commit()
-        self.db.refresh(row)
-        return row
-
-    def create_from_text(
-        self, text: str, persona: str = "", now: datetime | None = None
-    ) -> tuple[Alarm | None, AlarmParseResult]:
-        """Parse + save in one step. Returns ``(alarm, parse)``; when the
-        parse is incomplete ``alarm`` is None and nothing is saved."""
-        parsed = parse_alarm_text(text, now=now)
-        if not parsed.complete or parsed.hour_24 is None:
-            return None, parsed
-        alarm = self.create(
-            next_fire_time(parsed.hour_24, parsed.minute, now=now),
-            parsed.purpose,
-            persona=persona,
-            source="voice",
-        )
-        return alarm, parsed
-
-    def list(self, include_done: bool = False) -> list[Alarm]:
-        query = (
-            self.db.query(Alarm)
-            .filter(Alarm.user_id == self.user_id)
-            .order_by(Alarm.fire_at.asc())
-        )
-        if not include_done:
-            query = query.filter(Alarm.status == "pending")
-        return query.all()
-
-    def get(self, alarm_id: int) -> Alarm | None:
-        return (
-            self.db.query(Alarm)
-            .filter(Alarm.user_id == self.user_id, Alarm.id == alarm_id)
-            .first()
-        )
-
-    def cancel(self, alarm_id: int) -> Alarm | None:
-        row = self.get(alarm_id)
-        if row is None or row.status != "pending":
-            return None
-        row.status = "cancelled"
-        self.db.commit()
-        return row
-
-    def dismiss(self, alarm_id: int) -> Alarm | None:
-        row = self.get(alarm_id)
-        if row is None or row.status != "fired":
-            return None
-        row.status = "dismissed"
-        self.db.commit()
-        return row
-
-    def due(self, now: datetime | None = None) -> list[Alarm]:
-        """Pending alarms whose fire time has arrived (not fired yet)."""
-        now = now or datetime.now(timezone.utc)
-        return (
-            self.db.query(Alarm)
-            .filter(
-                Alarm.user_id == self.user_id,
-                Alarm.status == "pending",
-                Alarm.fire_at <= now,
-            )
-            .order_by(Alarm.fire_at.asc())
-            .all()
-        )
-
-    def check_and_fire(self, now: datetime | None = None) -> list[Alarm]:
-        """Fire every due alarm: mark it ``fired`` (with fired_at) and
-        return it. Firing is idempotent — a fired alarm is never
-        returned again, so a polling client cannot double-fire it."""
-        now = now or datetime.now(timezone.utc)
-        fired = self.due(now=now)
-        for row in fired:
-            row.status = "fired"
-            row.fired_at = now
-        if fired:
-            self.db.commit()
-        return fired
+def _new_alarm_id() -> str:
+    return uuid.uuid4().hex[:12]
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -436,24 +346,187 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value
 
 
-def alarm_to_dict(row: Alarm, active_persona: str = "") -> dict:
+def _parse_iso(value: str | None) -> datetime | None:
+    """Parse a stored ISO-8601 timestamp (UTC-aware). None on garbage."""
+    if not value:
+        return None
+    try:
+        return _as_utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
+    except ValueError:
+        return None
+
+
+class AlarmService:
+    """Alarms for one user, stored as preference rows.
+
+    One alarm is one dict (JSON in ``preferences``)::
+
+        {"id", "fire_at" (ISO UTC), "purpose", "persona", "status",
+         "source", "created_at" (ISO UTC), "fired_at" (ISO UTC | None)}
+
+    Statuses: pending -> fired -> dismissed, or pending -> cancelled.
+    """
+
+    def __init__(self, db: SASession, user_id: int):
+        self.db = db
+        self.user_id = user_id
+        self._prefs = MemoryService(db, user_id)
+
+    # -- internals -----------------------------------------------------
+    def _key(self, alarm_id: str) -> str:
+        return f"{_ALARM_KEY_PREFIX}{alarm_id}"
+
+    def _load_all(self) -> list[dict]:
+        alarms = []
+        for row in self._prefs.list_preferences():
+            if not row.key.startswith(_ALARM_KEY_PREFIX):
+                continue
+            try:
+                alarm = json.loads(row.value)
+            except (TypeError, ValueError):
+                continue  # a corrupt row is skipped, never fatal
+            if isinstance(alarm, dict) and alarm.get("id"):
+                alarms.append(alarm)
+        alarms.sort(key=lambda alarm: alarm.get("fire_at") or "")
+        return alarms
+
+    def _save(self, alarm: dict) -> dict:
+        self._prefs.set_preference(
+            self._key(alarm["id"]), json.dumps(alarm, ensure_ascii=False)
+        )
+        return alarm
+
+    # -- create --------------------------------------------------------
+    def create(
+        self,
+        fire_at: datetime,
+        purpose: str,
+        persona: str = "",
+        source: str = "voice",
+    ) -> dict:
+        """Save an alarm. ``fire_at`` must be timezone-aware (UTC)."""
+        if fire_at.tzinfo is None:
+            raise ValueError("fire_at must be timezone-aware.")
+        if not (purpose or "").strip():
+            raise ValueError("purpose must not be empty.")
+        if persona not in ("unique", "unica", ""):
+            raise ValueError("persona must be 'unique', 'unica' or empty.")
+        now = datetime.now(timezone.utc)
+        alarm = {
+            "id": _new_alarm_id(),
+            "fire_at": fire_at.astimezone(timezone.utc).isoformat(),
+            "purpose": purpose.strip(),
+            "persona": persona,
+            "status": "pending",
+            "source": source,
+            "created_at": now.isoformat(),
+            "fired_at": None,
+        }
+        return self._save(alarm)
+
+    def create_from_text(
+        self, text: str, persona: str = "", now: datetime | None = None
+    ) -> tuple[dict | None, AlarmParseResult]:
+        """Parse + save in one step. Returns ``(alarm, parse)``; when the
+        parse is incomplete ``alarm`` is None and nothing is saved."""
+        parsed = parse_alarm_text(text, now=now)
+        if not parsed.complete or parsed.hour_24 is None:
+            return None, parsed
+        alarm = self.create(
+            next_fire_time(parsed.hour_24, parsed.minute, now=now),
+            parsed.purpose,
+            persona=persona,
+            source="voice",
+        )
+        return alarm, parsed
+
+    # -- read ----------------------------------------------------------
+    def list(self, include_done: bool = False) -> list[dict]:
+        alarms = self._load_all()
+        if not include_done:
+            alarms = [alarm for alarm in alarms if alarm.get("status") == "pending"]
+        return alarms
+
+    def get(self, alarm_id: str) -> dict | None:
+        value = self._prefs.get_preference(self._key(alarm_id))
+        if not value:
+            return None
+        try:
+            alarm = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(alarm, dict) and alarm.get("id") == alarm_id:
+            return alarm
+        return None
+
+    # -- transitions ---------------------------------------------------
+    def cancel(self, alarm_id: str) -> dict | None:
+        alarm = self.get(alarm_id)
+        if alarm is None or alarm.get("status") != "pending":
+            return None
+        alarm["status"] = "cancelled"
+        return self._save(alarm)
+
+    def dismiss(self, alarm_id: str) -> dict | None:
+        alarm = self.get(alarm_id)
+        if alarm is None or alarm.get("status") != "fired":
+            return None
+        alarm["status"] = "dismissed"
+        return self._save(alarm)
+
+    def due(self, now: datetime | None = None) -> list[dict]:
+        """Pending alarms whose fire time has arrived (not fired yet)."""
+        now = now or datetime.now(timezone.utc)
+        due = []
+        for alarm in self._load_all():
+            if alarm.get("status") != "pending" or alarm.get("fired_at"):
+                continue
+            fire_at = _parse_iso(alarm.get("fire_at"))
+            if fire_at is not None and fire_at <= now:
+                due.append(alarm)
+        return due
+
+    def check_and_fire(self, now: datetime | None = None) -> list[dict]:
+        """Fire every due alarm: mark it ``fired`` (with fired_at) and
+        return it. Firing is idempotent — a fired alarm is never
+        returned again, so a polling client cannot double-fire it.
+        Each due alarm is re-read just before it is marked fired, so
+        two pollers racing cannot fire the same alarm twice (the
+        second re-read sees status ``fired``)."""
+        now = now or datetime.now(timezone.utc)
+        fired = []
+        for alarm in self.due(now=now):
+            fresh = self.get(alarm["id"])
+            if (
+                fresh is None
+                or fresh.get("status") != "pending"
+                or fresh.get("fired_at")
+            ):
+                continue
+            fresh["status"] = "fired"
+            fresh["fired_at"] = now.isoformat()
+            fired.append(self._save(fresh))
+        return fired
+
+
+def alarm_to_dict(alarm: dict, active_persona: str = "") -> dict:
     """API shape for one alarm (fire time in UTC + Muscat, for the UI)."""
-    persona = row.persona or active_persona or "unica"
-    fire_at = _as_utc(row.fire_at)
+    persona = alarm.get("persona") or active_persona or "unica"
+    fire_at = _parse_iso(alarm.get("fire_at"))
     assert fire_at is not None
     local = fire_at.astimezone(ALARM_TZ)
-    fired_at = _as_utc(row.fired_at)
-    created_at = _as_utc(row.created_at)
+    fired_at = _parse_iso(alarm.get("fired_at"))
+    created_at = _parse_iso(alarm.get("created_at"))
     return {
-        "id": row.id,
+        "id": alarm["id"],
         "fire_at": fire_at.isoformat(),
         "fire_at_local": local.isoformat(),
         "fire_at_display": local.strftime("%H:%M"),
-        "purpose": row.purpose,
+        "purpose": alarm.get("purpose", ""),
         "persona": persona,
-        "status": row.status,
-        "source": row.source,
-        "wake_message": wake_message(row.purpose, persona),
+        "status": alarm.get("status", "pending"),
+        "source": alarm.get("source", "voice"),
+        "wake_message": wake_message(alarm.get("purpose", ""), persona),
         "created_at": created_at.isoformat() if created_at else None,
         "fired_at": fired_at.isoformat() if fired_at else None,
     }

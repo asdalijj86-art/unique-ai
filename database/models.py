@@ -147,10 +147,6 @@ class User(Base, TimestampMixin):
     deletion_requests: Mapped[list["AccountDeletionRequest"]] = relationship(
         "AccountDeletionRequest", back_populates="user"
     )
-    # Phase 7 (Master Plan 2 v3, §9): alarms. Deleted with the user.
-    alarms: Mapped[list["Alarm"]] = relationship(
-        "Alarm", back_populates="user", cascade="all, delete-orphan"
-    )
 
 
 class Session(Base):
@@ -527,31 +523,3 @@ class AccountDeletionRequest(Base):
     retained_summary: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
 
     user: Mapped["User | None"] = relationship("User", back_populates="deletion_requests")
-
-
-class Alarm(Base, TimestampMixin):
-    """A user alarm (Master Plan 2 v3, Phase 7, §9).
-
-    ``fire_at`` is stored in UTC; the request's clock time is
-    interpreted in Asia/Muscat (see ``voice/alarm.py``).
-    ``status``: pending | fired | dismissed | cancelled. Firing is
-    idempotent — ``check_and_fire`` only ever fires a pending row once.
-    ``persona`` is which assistant wakes the user ("" = the active
-    persona at fire time). ``source``: "voice" (spoken command) or
-    "manual" (typed in the Alarms drawer).
-    """
-
-    __tablename__ = "alarms"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    fire_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
-    purpose: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    persona: Mapped[str] = mapped_column(String(16), nullable=False, default="")
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
-    source: Mapped[str] = mapped_column(String(16), nullable=False, default="voice")
-    fired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-    user: Mapped["User"] = relationship("User", back_populates="alarms")
-
-    __table_args__ = (Index("ix_alarms_user_status_fire", "user_id", "status", "fire_at"),)

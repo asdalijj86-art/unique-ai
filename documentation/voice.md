@@ -162,10 +162,11 @@ commands, barge-in hardening and the offline matrix.
   alarms (below).
 - Auth matrix, as on every v1 surface: no token 401, non-owner 403,
   bad input 400, unknown alarm 404, Master Lock 423 on mutations
-  (reads still work). Alarm *firing* (`POST .../check`) is the system
-  keeping a promise made before the lock, not a new user change, so it
-  is owner-only but not lock-gated — a lock must never silence an
-  alarm. The WebSocket accepts `{"type": "wake_word", "enabled": …}`
+  (reads still work). Alarm *firing* (`POST .../check`) is a mutation
+  (pending -> fired), so it is lock-gated too — while the lock is on
+  it returns 423 and the alarm stays pending, then fires on the next
+  check after unlock (the emergency-stop contract is that a lock
+  halts automation; the alarm is never lost). The WebSocket accepts `{"type": "wake_word", "enabled": …}`
   to arm/disarm mid-call (session-only; the stored preference changes
   through the endpoint).
 
@@ -202,9 +203,16 @@ sits at the top of the app (the alarm bar); the PWA polls
 `POST /api/v1/alarms/check` while the app is open, and a fired alarm
 is spoken by the chosen assistant (local Piper leg when the network is
 off) + shown as a notification. Firing is idempotent — a fired alarm
-is never returned again. **Honest limit: an alarm fires ONLY while the
-laptop is on and the app is open** — there is no background service
-that can wake a closed laptop.
+is never returned again, and each due alarm is re-read just before it
+is marked fired so two pollers cannot fire it twice. Storage: one
+row per alarm in the per-user `preferences` table (key `alarm.<id>`,
+JSON value) — no table of its own, so the schema stays at 15 tables
+and a pre-Phase-7 database needs no migration; alarms are local to
+this database and are not synced. While the Master Lock is on, firing
+waits (423) and the alarm fires on the next check after unlock.
+**Honest limit: an alarm fires ONLY while the laptop is on and the
+app is open** — there is no background service that can wake a
+closed laptop.
 
 ### Voice commands (T-30)
 

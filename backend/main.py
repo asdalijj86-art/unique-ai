@@ -3918,15 +3918,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     event="alarm.created",
                     user_id=user.id,
                     detail=(
-                        f"Alarm set by voice for {alarm.fire_at.isoformat()} "
-                        f"({alarm.purpose})."
+                        f"Alarm set by voice for {alarm['fire_at']} "
+                        f"({alarm['purpose']})."
                     ),
                 )
                 shown = alarm_to_dict(alarm, get_active_persona(db, user.id))
                 return {
                     "reply": (
                         f"Alarm set for {shown['fire_at_display']} — "
-                        f"{alarm.purpose}."
+                        f"{alarm['purpose']}."
                     ),
                     "event": {
                         "action": "set_alarm",
@@ -4100,9 +4100,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # routes above stay untouched and share the same helpers.
     # Auth matrix, same as every v1 surface: no token 401, non-owner
     # 403, unknown persona/alarm 400/404, Master Lock 423 on mutations
-    # (reads still work). Alarm firing (POST .../check) is the system
-    # keeping a promise made before the lock, not a new user change,
-    # so it uses _current_owner — a lock must never silence an alarm.
+    # (reads still work). Alarm firing (POST .../check) is a mutation
+    # (pending -> fired), so it uses _mutating_owner like every other
+    # mutating route — the Master Lock introspection test enforces
+    # this, and the emergency-stop contract is that a lock halts
+    # automation. A locked alarm is NOT lost: it stays pending and
+    # fires on the next check after unlock.
 
     @app.get("/api/v1/voice/status")
     def voice_v1_status_route(
@@ -4235,8 +4238,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "alarm.created",
                 user_id=user.id,
                 detail=(
-                    f"Alarm set by voice for {alarm.fire_at.isoformat()} "
-                    f"({alarm.purpose})."
+                    f"Alarm set by voice for {alarm['fire_at']} "
+                    f"({alarm['purpose']})."
                 ),
                 ip_address=_client_ip(request),
             )
@@ -4277,8 +4280,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "alarm.created",
                 user_id=user.id,
                 detail=(
-                    f"Alarm set manually for {alarm.fire_at.isoformat()} "
-                    f"({alarm.purpose})."
+                    f"Alarm set manually for {alarm['fire_at']} "
+                    f"({alarm['purpose']})."
                 ),
                 ip_address=_client_ip(request),
             )
@@ -4311,14 +4314,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/alarms/check")
     def check_alarms_route(
         request: Request,
-        user: User = Depends(_current_owner),
+        user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
     ):
         """Fire every due alarm (mark fired, return with wake message).
 
         The PWA polls this while the app is open — the honest limit is
         that a closed app polls nothing, so an alarm fires only while
-        the laptop is on and the app is open.
+        the laptop is on and the app is open. While the Master Lock is
+        on this returns 423 (firing is a mutation); the alarm stays
+        pending and fires on the next check after unlock.
         """
         active = get_active_persona(db, user.id)
         fired = _alarm_service(user, db).check_and_fire()
@@ -4327,14 +4332,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 db,
                 "alarm.fired",
                 user_id=user.id,
-                detail=f"Alarm fired for {row.fire_at.isoformat()} ({row.purpose}).",
+                detail=f"Alarm fired for {row['fire_at']} ({row['purpose']}).",
                 ip_address=_client_ip(request),
             )
         return {"fired": [alarm_to_dict(row, active) for row in fired]}
 
     @app.get("/api/v1/alarms/{alarm_id}")
     def get_alarm_route(
-        alarm_id: int,
+        alarm_id: str,
         user: User = Depends(_current_owner),
         db: SASession = Depends(get_db),
     ):
@@ -4348,7 +4353,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.delete("/api/v1/alarms/{alarm_id}")
     def cancel_alarm_route(
-        alarm_id: int,
+        alarm_id: str,
         request: Request,
         user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
@@ -4361,23 +4366,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"No alarm {alarm_id}.",
             )
-        if service.cancel(alarm_id) is None:
+        updated = service.cancel(alarm_id)
+        if updated is None:
+            current = service.get(alarm_id)
+            current_status = current["status"] if current else "unknown"
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Alarm {alarm_id} is {row.status} and cannot be cancelled.",
+                detail=f"Alarm {alarm_id} is {current_status} and cannot be cancelled.",
             )
         write_audit_log(
             db,
             "alarm.cancelled",
             user_id=user.id,
-            detail=f"Alarm {alarm_id} cancelled ({row.purpose}).",
+            detail=f"Alarm {alarm_id} cancelled ({updated['purpose']}).",
             ip_address=_client_ip(request),
         )
-        return {"status": "cancelled", "alarm": alarm_to_dict(row, get_active_persona(db, user.id))}
+        return {"status": "cancelled", "alarm": alarm_to_dict(updated, get_active_persona(db, user.id))}
 
     @app.post("/api/v1/alarms/{alarm_id}/dismiss")
     def dismiss_alarm_route(
-        alarm_id: int,
+        alarm_id: str,
         request: Request,
         user: User = Depends(_mutating_owner),
         db: SASession = Depends(get_db),
@@ -4390,19 +4398,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"No alarm {alarm_id}.",
             )
-        if service.dismiss(alarm_id) is None:
+        updated = service.dismiss(alarm_id)
+        if updated is None:
+            current = service.get(alarm_id)
+            current_status = current["status"] if current else "unknown"
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Alarm {alarm_id} is {row.status} and cannot be dismissed.",
+                detail=f"Alarm {alarm_id} is {current_status} and cannot be dismissed.",
             )
         write_audit_log(
             db,
             "alarm.dismissed",
             user_id=user.id,
-            detail=f"Alarm {alarm_id} dismissed ({row.purpose}).",
+            detail=f"Alarm {alarm_id} dismissed ({updated['purpose']}).",
             ip_address=_client_ip(request),
         )
-        return {"status": "dismissed", "alarm": alarm_to_dict(row, get_active_persona(db, user.id))}
+        return {"status": "dismissed", "alarm": alarm_to_dict(updated, get_active_persona(db, user.id))}
 
     # --- Integrations (Phase 12, plan §11) ---------------------------
     # Owner-only. Statuses are honest by construction: the service

@@ -37,7 +37,6 @@ from datetime import datetime, timezone
 import pytest
 
 from database.migrations import apply_migrations, get_schema_version
-from database.models import Base
 from voice.alarm import (
     AlarmParseResult,
     next_fire_time,
@@ -755,11 +754,19 @@ def test_alarm_auth_matrix(client):
         assert getattr(client, method)(path, headers=_guest_headers(client)).status_code == 403, (method, path)
 
 
-def test_alarm_master_lock_423_but_firing_and_reads_still_work(client):
+def test_alarm_master_lock_423_freezes_firing_then_fires_after_unlock(client):
     owner = _owner_headers(client)
+    res = client.post(
+        "/api/v1/alarms", headers=owner,
+        json={"fire_at": "2020-01-01T00:00:00+00:00", "purpose": "locked alarm", "persona": "unica"},
+    )
+    assert res.status_code == 201, res.text
+    alarm_id = res.json()["alarm"]["id"]
     _lock(client, owner)
     try:
-        # Mutations refuse with 423 while locked.
+        # Mutations refuse with 423 while locked — including firing
+        # (pending -> fired is a mutation, and the emergency-stop
+        # contract is that a lock halts automation).
         assert client.post(
             "/api/v1/alarms", headers=owner,
             json={"text": "الارم لگا دو، صبح سات بجے، کام کے لیے"},
@@ -770,19 +777,17 @@ def test_alarm_master_lock_423_but_firing_and_reads_still_work(client):
         assert client.post(
             "/api/v1/voice/settings", headers=owner, json={"persona": "unica", "rate": 1.1}
         ).status_code == 423
+        assert client.post("/api/v1/alarms/check", headers=owner).status_code == 423
         # Reads still work.
         assert client.get("/api/v1/alarms", headers=owner).status_code == 200
         assert client.get("/api/v1/voice/wake-word", headers=owner).status_code == 200
         assert client.get("/api/v1/voice/offline", headers=owner).status_code == 200
-        # Firing is the system keeping a promise, not a new user
-        # change — a lock must never silence an alarm.
-        assert client.post("/api/v1/alarms/check", headers=owner).status_code == 200
+        assert client.get("/api/v1/alarms/due", headers=owner).json() != []
     finally:
         _unlock(client, owner)
-    assert client.post(
-        "/api/v1/alarms", headers=owner,
-        json={"text": "الارم لگا دو، صبح سات بجے، کام کے لیے"},
-    ).status_code == 201
+    # The locked alarm is NOT lost: it fires on the next check.
+    fired = client.post("/api/v1/alarms/check", headers=owner).json()["fired"]
+    assert [a["id"] for a in fired] == [alarm_id]
 
 
 def test_alarm_check_fires_with_network_blocked(client, monkeypatch):
@@ -806,30 +811,37 @@ def test_alarm_check_fires_with_network_blocked(client, monkeypatch):
     assert len(fired) == 1
 
 
-def test_init_db_migrates_pre_phase7_database(tmp_path):
-    """A genuine pre-Phase-7 (v2) database gains the alarms table from
-    apply_migrations — schema version stays 2 by design (see
-    database/migrations.py)."""
+def test_alarms_need_no_schema_change(tmp_path):
+    """Alarms live in the preferences table (one row per alarm), so a
+    genuine pre-Phase-7 (v2) database works for alarms as-is:
+    apply_migrations adds no table, schema version stays 2, and the
+    Postgres table count stays 15 (test_postgres_ddl_compiles_for_all_
+    tables pins it)."""
     from sqlalchemy import create_engine, inspect
+    from sqlalchemy.orm import sessionmaker
+
+    from database.models import User
+    from voice.alarm import AlarmService
 
     path = tmp_path / "pre7.db"
     engine = create_engine(f"sqlite:///{path}")
-    tables = [
-        t for t in Base.metadata.tables.values()
-        if t.name not in ("alarms", "schema_migrations")
-    ]
-    Base.metadata.create_all(bind=engine, tables=tables)
-    from database.migrations import _migration_table, _record_version
-
-    _migration_table().create(bind=engine, checkfirst=True)
-    with engine.begin() as conn:
-        _record_version(conn, 1)
-        _record_version(conn, 2)
-    assert "alarms" not in inspect(engine).get_table_names()
     assert apply_migrations(engine) == 2
     assert get_schema_version(engine) == 2
-    assert "alarms" in inspect(engine).get_table_names()
-    assert apply_migrations(engine) == 2  # idempotent re-run
+    assert "alarms" not in inspect(engine).get_table_names()
+    db = sessionmaker(bind=engine)()
+    user = User(username="owner", password_hash="x")
+    db.add(user)
+    db.commit()
+    svc = AlarmService(db, user.id)
+    alarm = svc.create(
+        datetime(2020, 1, 1, tzinfo=timezone.utc), "no migration", persona="unica"
+    )
+    assert alarm["status"] == "pending"
+    assert [a["id"] for a in svc.due()] == [alarm["id"]]
+    fired = svc.check_and_fire()
+    assert len(fired) == 1 and fired[0]["status"] == "fired"
+    assert get_schema_version(engine) == 2
+    assert "alarms" not in inspect(engine).get_table_names()
 
 
 # ----------------------------------------------------------------------
