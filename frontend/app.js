@@ -1094,13 +1094,20 @@
 
   /* ---------- drawer ---------- */
   function openDrawer(title, build) {
+    /* The camera must never run without its visible LIVE indicator,
+       which lives in the Camera drawer — switching panels stops it. */
+    stopCamera();
     $("drawerTitle").textContent = title;
     var body = $("drawerBody");
     body.innerHTML = "";
     build(body);
     $("drawer").hidden = false;
   }
-  function closeDrawer() { $("drawer").hidden = true; }
+  function closeDrawer() {
+    /* Same rule as openDrawer: closing the panel stops the camera. */
+    stopCamera();
+    $("drawer").hidden = true;
+  }
   function drawerError(body, err) {
     var p = document.createElement("p");
     p.className = "form-error";
@@ -1576,6 +1583,223 @@
         }).catch(function (err) { drawerError(body, err); });
       }
       reload();
+    });
+  }
+
+  /* ---------- privacy (Master Plan 2 v3, Phase 9, §23) ---------- */
+  /* Consequences FIRST, then export, then the two-step deletion
+     flow (request with re-authentication → confirm with explicit
+     final approval + re-authentication again). Nothing is deleted
+     by opening this panel — step 2 is the only destructive step. */
+  function openPrivacy() {
+    openDrawer("Privacy — your data", function (body) {
+      var msg = document.createElement("p");
+      msg.id = "privacyMsg";
+      msg.className = "muted";
+      msg.setAttribute("role", "status");
+      api("/api/v1/privacy/retention").then(function (res) {
+        if (!res) return;
+        var h = document.createElement("h3");
+        h.textContent = "What happens if you delete your account";
+        body.appendChild(h);
+        var p = document.createElement("p");
+        p.textContent = res.retention_statement;
+        body.appendChild(p);
+      }).catch(function (err) { drawerError(body, err); });
+
+      var expH = document.createElement("h3");
+      expH.textContent = "Export all my data";
+      body.appendChild(expH);
+      phase3Note(body, "One readable file: your memories, conversations, preferences, projects, tasks, sessions, devices, agent permissions, stored API keys (masked only — key values are never exported), sync history and your audit events, with a human-readable summary on top.");
+      var expBtn = document.createElement("button");
+      expBtn.className = "btn btn-small";
+      expBtn.type = "button";
+      expBtn.textContent = "Download my data (JSON)";
+      expBtn.addEventListener("click", function () {
+        msg.textContent = "Preparing your export…";
+        apiBlob("/api/v1/privacy/export").then(function (blob) {
+          if (blob) {
+            downloadBlob(blob, "unique-ai-privacy-export.json");
+            msg.textContent = "Your data export was downloaded.";
+          }
+        }).catch(function (err) { msg.textContent = "Export failed: " + err.message; });
+      });
+      body.appendChild(expBtn);
+      body.appendChild(msg);
+
+      var delH = document.createElement("h3");
+      delH.textContent = "Delete my account";
+      body.appendChild(delH);
+      phase3Note(body, "Two steps, both need your password: step 1 requests the deletion (nothing is deleted yet, you can cancel any time); step 2 is the final approval — after it, your account and personal data are gone and you are signed out.");
+      var flow = document.createElement("div");
+      body.appendChild(flow);
+      function reload() {
+        api("/api/v1/account/delete/status").then(function (res) {
+          if (!res) return;
+          flow.innerHTML = "";
+          var pending = res.pending;
+          var pw = document.createElement("input");
+          pw.type = "password";
+          pw.placeholder = pending ? "Your password (again)" : "Your password";
+          pw.setAttribute("aria-label", "Your password");
+          pw.autocomplete = "current-password";
+          flow.appendChild(pw);
+          var line = document.createElement("p");
+          line.className = "muted";
+          flow.appendChild(line);
+          if (!pending) {
+            line.textContent = "No deletion requested. Your account is active.";
+            var btn = document.createElement("button");
+            btn.className = "btn btn-danger";
+            btn.type = "button";
+            btn.textContent = "Request account deletion (step 1 of 2)";
+            btn.addEventListener("click", function () {
+              if (!pw.value) { line.textContent = "Type your password first."; return; }
+              btn.disabled = true;
+              api("/api/v1/account/delete/request", { method: "POST", noAuthRedirect: true, body: { password: pw.value } })
+                .then(function () { reload(); })
+                .catch(function () { btn.disabled = false; line.textContent = "Wrong password — nothing was deleted. Try again."; });
+            });
+            flow.appendChild(btn);
+          } else {
+            line.textContent = "Deletion requested. Nothing is deleted yet — confirm below, or cancel.";
+            var checkRow = document.createElement("label");
+            var check = document.createElement("input");
+            check.type = "checkbox";
+            checkRow.appendChild(check);
+            checkRow.appendChild(document.createTextNode(" I understand — delete my account and all my personal data permanently."));
+            flow.appendChild(checkRow);
+            var confirmBtn = document.createElement("button");
+            confirmBtn.className = "btn btn-danger";
+            confirmBtn.type = "button";
+            confirmBtn.textContent = "Delete my account permanently (step 2 of 2)";
+            confirmBtn.addEventListener("click", function () {
+              if (!pw.value) { line.textContent = "Type your password first."; return; }
+              if (!check.checked) { line.textContent = "Tick the confirmation box to approve the deletion."; return; }
+              if (!window.confirm("Really delete your account and all personal data? This cannot be undone.")) return;
+              confirmBtn.disabled = true;
+              api("/api/v1/account/delete/confirm", { method: "POST", noAuthRedirect: true, body: { password: pw.value, confirm: true } })
+                .then(function () { showLogin("Your account was deleted. You are signed out."); })
+                .catch(function () { confirmBtn.disabled = false; line.textContent = "Wrong password — nothing was deleted. Try again."; });
+            });
+            flow.appendChild(confirmBtn);
+            var cancelBtn = document.createElement("button");
+            cancelBtn.className = "btn";
+            cancelBtn.type = "button";
+            cancelBtn.textContent = "Cancel the deletion request";
+            cancelBtn.addEventListener("click", function () {
+              api("/api/v1/account/delete/cancel", { method: "POST" }).then(function () { reload(); })
+                .catch(function (err) { line.textContent = "Cancel failed: " + err.message; });
+            });
+            flow.appendChild(cancelBtn);
+          }
+        }).catch(function (err) { drawerError(body, err); });
+      }
+      reload();
+    });
+  }
+
+  /* ---------- camera (Master Plan 2 v3, Phase 9, §15 — T-20) ------ */
+  /* Ported from the old app's camera-look pattern (chat.tsx): the
+     video element is ALWAYS mounted but NEVER shown on screen — his
+     own picture never appears. Only the "📷 کیمرہ لائیو" label and
+     the Stop button are visible while the camera is on. The camera
+     opens only when the user taps Start (the browser asks permission
+     each time); it stops when the user taps Stop, when the drawer
+     closes or changes, or when the tab is hidden — it must never run
+     without its visible LIVE indicator. There is NO capture path in
+     this phase: no canvas, no MediaRecorder, no photo/video save or
+     upload. Saving or uploading would need the user's explicit
+     permission first, and that step is not built yet. */
+  var cameraStream = null;
+  var cameraVideoEl = null;
+  var cameraLiveEl = null;
+
+  function stopCamera() {
+    if (cameraStream) {
+      cameraStream.getTracks().forEach(function (t) { t.stop(); });
+      cameraStream = null;
+    }
+    if (cameraVideoEl) { cameraVideoEl.srcObject = null; }
+    if (cameraLiveEl) { cameraLiveEl.hidden = true; cameraLiveEl.textContent = ""; }
+    var stopBtn = $("cameraStopBtn");
+    if (stopBtn) stopBtn.disabled = true;
+    var startBtn = $("cameraStartBtn");
+    if (startBtn) startBtn.disabled = false;
+  }
+
+  function openCamera() {
+    openDrawer("Camera", function (body) {
+      phase3Note(body, "Your camera opens only when you tap Start, and only for this session. Your picture NEVER shows on screen: the video element is mounted but invisible (1×1, fully transparent) — only the “📷 کیمرہ لائیو” label and the Stop button are visible. No photo or video is saved or uploaded in this version — there is no capture path at all. Saving or uploading would need your explicit permission first, and that step is not built yet.");
+      /* Hidden preview — the video element exists so the stream has
+         somewhere to go, and is never rendered (see stopCamera). */
+      var video = document.createElement("video");
+      video.id = "cameraPreviewVideo";
+      video.muted = true;
+      video.playsInline = true;
+      video.autoplay = true;
+      video.setAttribute("aria-hidden", "true");
+      video.style.cssText = "position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;";
+      body.appendChild(video);
+      cameraVideoEl = video;
+      var live = document.createElement("p");
+      live.id = "cameraLiveLabel";
+      live.className = "camera-live";
+      live.hidden = true;
+      live.setAttribute("role", "status");
+      body.appendChild(live);
+      cameraLiveEl = live;
+      var statusLine = document.createElement("p");
+      statusLine.className = "muted";
+      statusLine.textContent = "Camera is off.";
+      body.appendChild(statusLine);
+      var row = document.createElement("div");
+      row.className = "row";
+      var startBtn = document.createElement("button");
+      startBtn.id = "cameraStartBtn";
+      startBtn.className = "btn btn-small btn-primary";
+      startBtn.type = "button";
+      startBtn.textContent = "Start camera";
+      startBtn.addEventListener("click", function () {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          statusLine.textContent = "This browser has no camera capture (getUserMedia missing).";
+          return;
+        }
+        statusLine.textContent = "Asking for camera permission…";
+        navigator.mediaDevices.getUserMedia({ video: true, audio: false }).then(function (stream) {
+          cameraStream = stream;
+          video.srcObject = stream;
+          return video.play();
+        }).then(function () {
+          live.hidden = false;
+          live.textContent = "📷 کیمرہ لائیو — camera is ON. Your picture is not shown.";
+          statusLine.textContent = "Camera is on. Tap Stop, close this panel, or hide the tab to turn it off.";
+          startBtn.disabled = true;
+          stopBtn.disabled = false;
+        }).catch(function (err) {
+          var name = err && err.name ? err.name : "";
+          if (name === "NotAllowedError") {
+            statusLine.textContent = "Camera permission denied — the camera stayed off and nothing was recorded.";
+          } else if (name === "NotFoundError") {
+            statusLine.textContent = "No camera was found on this device.";
+          } else {
+            statusLine.textContent = "Could not start the camera: " + (err && err.message ? err.message : "unknown error");
+          }
+        });
+      });
+      row.appendChild(startBtn);
+      var stopBtn = document.createElement("button");
+      stopBtn.id = "cameraStopBtn";
+      stopBtn.className = "btn btn-small btn-danger";
+      stopBtn.type = "button";
+      stopBtn.textContent = "Stop camera";
+      stopBtn.disabled = true;
+      stopBtn.addEventListener("click", function () {
+        stopCamera();
+        statusLine.textContent = "Camera is off.";
+      });
+      row.appendChild(stopBtn);
+      body.appendChild(row);
     });
   }
 
@@ -2294,6 +2518,91 @@
         body.appendChild(enrolBtn);
       }).catch(function (err) { drawerError(body, err); });
 
+      var keysH = document.createElement("h3");
+      keysH.textContent = "API keys — per person, encrypted";
+      body.appendChild(keysH);
+      phase3Note(body, "One key per service, encrypted with AES-256-GCM and stored for you only. Listings show only the masked value (•••• + last 4 characters) — a key value is never shown, logged or sent back. Integrations use your stored key first; environment variables remain the legacy fallback. Saving a key for a service replaces the old one; Rotate records the replacement. Deleting a stored key falls back to the environment variable (if one is set).");
+      var keysWrap = document.createElement("div");
+      body.appendChild(keysWrap);
+      var keyProv = document.createElement("select");
+      keyProv.setAttribute("aria-label", "Service for this API key");
+      ["whatsapp", "facebook", "instagram", "tiktok", "youtube", "gmail", "drive", "calendar", "gemini"].forEach(function (name) {
+        var o = document.createElement("option");
+        o.value = name; o.textContent = name;
+        keyProv.appendChild(o);
+      });
+      body.appendChild(keyProv);
+      var keyInput = document.createElement("input");
+      keyInput.type = "password";
+      keyInput.placeholder = "Paste the API key (it is encrypted on save)";
+      keyInput.setAttribute("aria-label", "API key value");
+      keyInput.autocomplete = "off";
+      body.appendChild(keyInput);
+      var keyRow = document.createElement("div");
+      keyRow.className = "row";
+      var saveKeyBtn = document.createElement("button");
+      saveKeyBtn.className = "btn btn-small btn-primary";
+      saveKeyBtn.type = "button";
+      saveKeyBtn.textContent = "Save / replace key";
+      saveKeyBtn.addEventListener("click", function () {
+        if (!keyInput.value) { $("securityMsg").textContent = "Paste the API key first."; return; }
+        api("/api/v1/api-keys", { method: "POST", body: { provider: keyProv.value, value: keyInput.value } })
+          .then(function (res) {
+            if (!res) return;
+            keyInput.value = "";
+            $("securityMsg").textContent = "Key saved for " + res.provider + " (" + res.masked + ").";
+            loadKeys();
+          })
+          .catch(function (err) { $("securityMsg").textContent = "Save failed: " + err.message; });
+      });
+      keyRow.appendChild(saveKeyBtn);
+      var rotateKeyBtn = document.createElement("button");
+      rotateKeyBtn.className = "btn btn-small";
+      rotateKeyBtn.type = "button";
+      rotateKeyBtn.textContent = "Rotate key";
+      rotateKeyBtn.addEventListener("click", function () {
+        if (!keyInput.value) { $("securityMsg").textContent = "Paste the NEW API key first, then Rotate."; return; }
+        api("/api/v1/api-keys/" + keyProv.value + "/rotate", { method: "POST", body: { provider: keyProv.value, value: keyInput.value } })
+          .then(function (res) {
+            if (!res) return;
+            keyInput.value = "";
+            $("securityMsg").textContent = "Key rotated for " + res.provider + " (" + res.masked + ").";
+            loadKeys();
+          })
+          .catch(function (err) { $("securityMsg").textContent = "Rotate failed: " + err.message; });
+      });
+      keyRow.appendChild(rotateKeyBtn);
+      body.appendChild(keyRow);
+      function loadKeys() {
+        api("/api/v1/api-keys").then(function (res) {
+          if (!res) return;
+          keysWrap.innerHTML = "";
+          if (!res.keys.length) {
+            keysWrap.innerHTML = "<p class=\"muted\">No API keys stored yet — integrations report needs-credentials until you store one or set the environment variable.</p>";
+            return;
+          }
+          var ul = document.createElement("ul");
+          res.keys.forEach(function (k) {
+            var li = document.createElement("li");
+            li.textContent = k.provider + " — " + k.masked + (k.rotated_at ? " (rotated " + k.rotated_at.slice(0, 10) + ")" : "");
+            var del = document.createElement("button");
+            del.className = "btn btn-small";
+            del.type = "button";
+            del.textContent = "Delete";
+            del.addEventListener("click", function () {
+              if (!window.confirm("Delete the stored key for " + k.provider + "? The integration will fall back to the environment variable.")) return;
+              api("/api/v1/api-keys/" + k.provider, { method: "DELETE" })
+                .then(function () { $("securityMsg").textContent = "Key deleted for " + k.provider + "."; loadKeys(); })
+                .catch(function (err) { $("securityMsg").textContent = "Delete failed: " + err.message; });
+            });
+            li.appendChild(del);
+            ul.appendChild(li);
+          });
+          keysWrap.appendChild(ul);
+        }).catch(function (err) { drawerError(body, err); });
+      }
+      loadKeys();
+
       refreshLock();
     });
   }
@@ -2307,7 +2616,7 @@
   }
 
   /* ---------- integrations (Phase 12, plan §11) ---------- */
-  /* Every card shows the HONEST status from GET /api/integrations
+  /* Every card shows the HONEST status from GET /api/v1/integrations
      (needs-credentials until the owner configures credentials —
      never a fake "Connected"), the credentials each service needs,
      a Test button that shows the real live-test result, read
@@ -2335,18 +2644,25 @@
     if (example && typeof example === "object" && Object.keys(example).length) return JSON.stringify(example, null, 2);
     return "{}";
   }
+  /* ---------- Integrations drawer ---------- */
+  /* Phase 9 (v3 §16/§17): this drawer calls only the versioned surface
+     /api/v1/integrations/*.
+     The old unversioned /api/integrations/* routes (Plan 1 Phase 12)
+     still exist server-side, untouched — the drawer no longer calls
+     them. */
   function openIntegrations() {
     openDrawer("Integrations", function (body) {
       var note = document.createElement("p");
       note.className = "muted";
       note.textContent = "Loading integrations…";
       body.appendChild(note);
-      api("/api/integrations").then(function (list) {
-        if (!list) return;
+      api("/api/v1/integrations").then(function (res) {
+        if (!res) return;
+        var list = res.integrations || res;
         body.innerHTML = "";
         var intro = document.createElement("p");
         intro.className = "muted";
-        intro.textContent = "Eight official-API integrations. A status is only “connected” after a live test succeeds with real credentials — with none configured, every integration honestly reports “needs-credentials”. Credentials are environment variables on the server (never entered or stored here). Sending, publishing and deleting always need two steps: create a draft, then confirm it.";
+        intro.textContent = "Eight official-API integrations. A status is only “connected” after a live test succeeds with real credentials — with none configured, every integration honestly reports “needs-credentials”. Store a key per service in Security → API keys (encrypted, per person); environment variables remain the legacy fallback. Sending, publishing and deleting always need two steps: create a draft, then confirm it.";
         body.appendChild(intro);
         list.forEach(function (entry) {
           var card = document.createElement("div");
@@ -2395,7 +2711,7 @@
           testBtn.addEventListener("click", function () {
             testBtn.disabled = true;
             resultLine.textContent = "Testing — live call to " + entry.api + "…";
-            api("/api/integrations/" + entry.name + "/test", { method: "POST", body: {} })
+            api("/api/v1/integrations/" + entry.name + "/test", { method: "POST", body: {} })
               .then(function (res) {
                 testBtn.disabled = false;
                 if (!res) return;
@@ -2441,7 +2757,7 @@
               if (q) params.q = q;
               readOut.hidden = false;
               readOut.textContent = "Running…";
-              api("/api/integrations/" + entry.name + "/read", { method: "POST", body: { action: readSel.value, params: params } })
+              api("/api/v1/integrations/" + entry.name + "/read", { method: "POST", body: { action: readSel.value, params: params } })
                 .then(function (res) { if (res) readOut.textContent = JSON.stringify(res, null, 2).slice(0, 4000); })
                 .catch(function (err) { readOut.textContent = "Failed: " + err.message; });
             });
@@ -2486,7 +2802,7 @@
                 confirmBtn.textContent = "Confirm — execute now";
                 confirmBtn.addEventListener("click", function () {
                   confirmBtn.disabled = true;
-                  api("/api/integrations/" + entry.name + "/confirm", { method: "POST", body: { draft_id: draft.id } })
+                  api("/api/v1/integrations/" + entry.name + "/confirm", { method: "POST", body: { draft_id: draft.id } })
                     .then(function (res) {
                       if (!res) return;
                       li.textContent = draft.action + " — " + res.status + (res.error ? " — " + res.error : "") + (res.result ? " — " + JSON.stringify(res.result).slice(0, 500) : "");
@@ -2505,7 +2821,7 @@
               var payload;
               try { payload = JSON.parse(payloadInput.value); }
               catch (e) { resultLine.textContent = "Draft payload is not valid JSON: " + e.message; return; }
-              api("/api/integrations/" + entry.name + "/draft", { method: "POST", body: { action: draftSel.value, payload: payload } })
+              api("/api/v1/integrations/" + entry.name + "/draft", { method: "POST", body: { action: draftSel.value, payload: payload } })
                 .then(function (res) {
                   if (!res) return;
                   resultLine.textContent = "Draft created — nothing was sent. Confirm it below to execute.";
@@ -2517,7 +2833,7 @@
             card.appendChild(payloadInput);
             card.appendChild(draftBtn);
             card.appendChild(draftList);
-            api("/api/integrations/" + entry.name + "/drafts").then(function (drafts) {
+            api("/api/v1/integrations/" + entry.name + "/drafts").then(function (drafts) {
               if (!drafts) return;
               drafts.filter(function (d) { return d.status === "pending"; }).forEach(renderDraft);
             }).catch(function () { /* pending drafts are a bonus, not a failure */ });
@@ -3321,6 +3637,14 @@
   $("accountBtn").addEventListener("click", openAccount);
   $("notificationsBtn").addEventListener("click", openNotifications);
   $("securityBtn").addEventListener("click", openSecurity);
+  $("privacyBtn").addEventListener("click", openPrivacy);
+  $("cameraBtn").addEventListener("click", openCamera);
+  /* The camera must never run while the tab is hidden — the user
+     must be able to SEE the LIVE indicator while it is on (ported
+     from the old app's camera-look rule). */
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) stopCamera();
+  });
   $("lockBannerUnlockBtn").addEventListener("click", function () {
     if (!window.confirm("Unlock UNIQUE AI? Agent sessions and changes will work again.")) return;
     api("/api/security/unlock", { method: "POST", body: { confirm: true } })
