@@ -21,7 +21,7 @@ is only about the window.
 
 | Need | Version / note |
 |---|---|
-| Linux (64-bit) | Tested on this VM (Ubuntu-based) and on the user's Chromebook Linux container (Debian-based). macOS/Windows are untested — the Python backend should run there, the Electron build steps are Linux-only. |
+| Linux (64-bit) | Tested on this VM (Ubuntu-based) and on the user's Chromebook Linux container (Debian-based). Windows/macOS packages are BUILT on Linux in Phase 10 (win-unpacked dir, mac .zip — see §5 and `documentation/platforms.md`); launching them on real Windows/macOS hardware is still UNTESTED, and the Windows NSIS installer + macOS .dmg cannot be built on Linux at all (exact reasons in `documentation/platforms.md` §4). |
 | Python | **3.12** (tested with 3.12.3). 3.11+ probably works; 3.12 is what the tests run on. |
 | git | Any recent version. |
 | Node.js + npm | **Only for the Electron app** (Option A). Node 20+ (tested with v24.22.1, npm 10.9.4). Not needed for Option B. |
@@ -132,8 +132,28 @@ Close the window and the backend stops with it.
 To build a distributable file instead of a folder:
 
 ```bash
-npm run dist         # builds dist/UNIQUE AI-1.0.0.AppImage
+npm run dist         # builds dist/UNIQUE AI-1.0.0.AppImage (~108 MB)
 ```
+
+For the other platforms (Phase 10, v3 §19 — full detail in
+`documentation/platforms.md`):
+
+```bash
+npx electron-builder --win dir   # dist/win-unpacked/ (~287 MB) — the shippable Windows build
+npm run dist:win                 # NSIS installer — CANNOT be built on Linux (needs 32-bit Wine; see platforms.md §4)
+npm run dist:mac                 # dist/UNIQUE AI-1.0.0-mac.zip (~104 MB, full .app, unsigned)
+                                 # the .dmg in the same command CANNOT be built on Linux (needs macOS-only sips/hdiutil)
+```
+
+The Windows and macOS packages are UNTESTED on real devices (no
+Windows/macOS hardware in this VM) — the win-unpacked and mac .zip
+artifacts are real builds whose contents were verified, but launching
+them on their target OS is still to be done on real hardware. The
+Chromebook route needs no Electron at all: install the PWA from
+Chrome (menu → "Install UNIQUE AI"); Windows 10 and 8/8.1 use the
+system-Chrome light web. Per-platform status, install guidance and
+sizes live in the app itself: the Platforms drawer (top-bar
+"Platforms" button) or `GET /api/v1/platforms`.
 
 Notes:
 
