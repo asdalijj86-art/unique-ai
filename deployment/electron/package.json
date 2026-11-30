@@ -1,1 +1,86 @@
-{"build":{"appId":"ai.unique.desktop","asar":false,"directories":{"output":"dist"},"files":[{"from":"../..","to":".","filter":["backend/**/*","frontend/**/*","core_brain/**/*","personalities/**/*","memory/**/*","agents/**/*","browser/**/*","task_engine/**/*","integrations/**/*","world_map/**/*","security/**/*","database/**/*","voice/**/*","config/**/*",".env.example","!**/__pycache__/**","!**/*.pyc"]},{"from":".","to":".","filter":["main.js","preload.js","package.json"]}],"linux":{"category":"Utility","target":["dir","AppImage"]},"productName":"UNIQUE AI"},"description":"UNIQUE AI — desktop AI assistant (Master Plan 1). Electron window around the Python/FastAPI backend + dashboard.","devDependencies":{"electron":"^35.0.0","electron-builder":"^26.0.0"},"main":"main.js","name":"unique-ai","private":true,"scripts":{"dist":"electron-builder --linux AppImage","pack":"electron-builder --linux dir","start":"electron ."},"version":"1.0.0"}
+{
+  "build": {
+    "appId": "ai.unique.desktop",
+    "asar": false,
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      {
+        "from": "../..",
+        "to": ".",
+        "filter": [
+          "backend/**/*",
+          "frontend/**/*",
+          "core_brain/**/*",
+          "personalities/**/*",
+          "memory/**/*",
+          "agents/**/*",
+          "browser/**/*",
+          "task_engine/**/*",
+          "integrations/**/*",
+          "world_map/**/*",
+          "platforms/**/*",
+          "security/**/*",
+          "database/**/*",
+          "voice/**/*",
+          "config/**/*",
+          ".env.example",
+          "controller/**/*",
+          "providers/**/*",
+          "studios/**/*",
+          "cloud/**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc"
+        ]
+      },
+      {
+        "from": ".",
+        "to": ".",
+        "filter": [
+          "main.js",
+          "preload.js",
+          "package.json"
+        ]
+      }
+    ],
+    "linux": {
+      "category": "Utility",
+      "target": [
+        "dir",
+        "AppImage"
+      ]
+    },
+    "productName": "UNIQUE AI",
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    },
+    "toolsets": {
+      "wine": "1.0.1"
+    }
+  },
+  "description": "UNIQUE AI \u2014 desktop AI assistant (Master Plan 1). Electron window around the Python/FastAPI backend + dashboard.",
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "main": "main.js",
+  "name": "unique-ai",
+  "private": true,
+  "scripts": {
+    "dist": "electron-builder --linux AppImage",
+    "pack": "electron-builder --linux dir",
+    "start": "electron .",
+    "dist:win": "electron-builder --win nsis",
+    "dist:mac": "electron-builder --mac dmg zip"
+  },
+  "version": "1.0.0"
+}
