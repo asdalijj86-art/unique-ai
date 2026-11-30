@@ -99,6 +99,47 @@ of silently leaving an empty map. `window.__uniqueMap` exposes
   real info, zoom buttons change the zoom, zero page errors and zero
   failed local requests. Screenshot: `/tmp/phase10-verify/map.png`.
 
+## Phase 8 additions (Master Plan 2 v3, §11, T-19)
+
+- **Major-cities info layer** (`world_map/tools.py:MAJOR_CITIES`,
+  `GET /api/v1/map/cities`): 13 cities — Muscat, Dubai, Karachi,
+  Lahore, Islamabad, Makkah, Madinah, Cairo, Istanbul, London, Paris,
+  New York, Tokyo — whose coordinates were VERIFIED live against
+  Nominatim on 2026-11-30. The PWA draws them as a GeoJSON source with
+  a circle layer for the gold dots AND one DOM label marker per city
+  (`renderCityMarkers` in `frontend/app.js`, `.city-label` in
+  `frontend/styles.css`), so every city shows WITH its name — never
+  dots alone (the user's binding MAP RULE). The names are deliberately
+  NOT a MapLibre symbol layer: the style carries no glyphs URL (no
+  font PBF is vendored, and the PWA doctrine forbids a runtime CDN
+  dependency), so a symbol layer's text-field silently rendered
+  nothing — the verifier caught this live on 2026-11-30 (dots only,
+  no "Muscat" label). DOM markers render fully offline, and
+  `window.__uniqueMap` exposes `cityLabels` (count) + `cityLabelNames`
+  so the live browser can assert them. Toggle: the "Major cities
+  (with names)" checkbox above the route row hides dots AND labels.
+- **Search-markers toggle:** the "Search markers" checkbox hides/shows
+  the gold search-result marker; selecting a city while it is off
+  leaves the marker off (the info panel still shows).
+- **Route display** (`POST /api/v1/map/route`, `world_map/tools.py:
+  route_between`): a straight line between two selected places +
+  the straight-line (great-circle) distance, honestly labelled
+  "straight line, not road routing" in the API response, the GeoJSON
+  properties AND the on-screen status. No routing key exists and no
+  road route is ever claimed. The PWA resolves place names against
+  the cities layer first, then the geocode proxy. Verified example:
+  Muscat → Dubai = 381.3 km straight line.
+- **Backend geocode proxy** (`GET /api/v1/map/geocode?q=…`): forwards
+  one Nominatim search with the 1 req/s usage-policy limit enforced
+  server-side (the PWA's direct Nominatim call falls back to it when
+  the direct call fails). Same response shape as the browser search
+  (name, display_name, lat, lon, type, class, address, importance).
+- **VM limitation (known, Phases 6/7):** VM egress blocks OSM tiles
+  directly — tests assert wiring + honest error handling, never fake
+  tile loads. `window.__uniqueMap` now also exposes `citiesVisible`
+  and `routeKm`.
+- Tests: `tests/test_phase8_study_studios_map.py` (T-19 section).
+
 ## Honest limits
 
 - Tiles and geocoding need internet — there is no offline tile pack

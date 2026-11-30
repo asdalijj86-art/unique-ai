@@ -63,6 +63,10 @@ tier" block fed by `GET /api/v1/status` + `GET /api/v1/cloud/status`.
 | Agents (Phase 5) | `GET /api/v1/agents` — the seven agents with lifecycle state (`running`/`paused`/`stopped`), live workspace status + profile dir, open tasks, permissions. Start/Pause/Resume/Stop buttons call `POST /api/v1/agents/{name}/{action}` (stop sends `confirm=true` after a confirm dialog). |
 | Controller (Phase 5) | Submit box → `POST /api/v1/controller/tasks`; routing table from `GET /api/v1/controller/routing` (retry limit 1 reassignment); recent tasks with progress + verification from `GET /api/v1/controller/tasks`; handoff trace from `GET /api/v1/controller/handoffs`. |
 | Offline indicator | Top-bar pill: `navigator.onLine` + API reachability (`/health` poll) + pending queue count from `GET /api/v1/sync/queue`. |
+| Studios (Phase 8) | Top-bar "Studios" button → `openStudios()` drawer with four tabs. Document: templates from `GET /api/v1/studios/document/templates`, create via `POST /api/v1/studios/document`, list + open (rendered HTML) + delete. Media: upload via `apiUpload` to `POST /api/v1/studios/media/upload`, list with real ffmpeg thumbnails, delete. Islamic: ayah lookup `GET /api/v1/studios/islamic/quran/ayah`, duas, hadith lookup, QA guidance (labelled). Game: idea → `POST /api/v1/studios/game`, list with Play (playable HTML in a new tab) + Download ZIP + delete. |
+| Study Studio (Phase 8) | Top-bar "Study Studio" button → `openStudy()` drawer: class picker (`GET /api/v1/study/levels`) + subject picker (`GET /api/v1/study/subjects`), ask (`POST /api/v1/study/ask` — answers only from source text), revision plan (`POST /api/v1/study/revision-plan`), practice, exams (`GET/POST/DELETE /api/v1/study/exams`), PCTB library (`GET /api/v1/study/library/books`), assignment builder (`POST /api/v1/study/assignment`). |
+| Side Browser (Phase 8) | Top-bar "Side Browser" button → `openSideBrowser()` drawer: address bar → `POST /api/v1/side-browser/navigate` (embed-forbidden hosts show the honest blocked message + "Open in a new tab"), Wikipedia search → `GET /api/v1/side-browser/wiki-search`, read page → `POST /api/v1/side-browser/read`, share to an agent → `POST /api/v1/side-browser/share`. |
+| Map (Phase 8) | The centre-panel map gains the major-cities layer toggle, the search-markers toggle, and the route row (From/To → `POST /api/v1/map/route`, straight-line distance labelled on screen). City search falls back to the server geocode proxy (`GET /api/v1/map/geocode`) when the direct Nominatim call fails. See `documentation/map.md`. |
 
 ### Honest "not yet built" list (never fake controls)
 
@@ -71,8 +75,12 @@ UI (Settings drawer → "Not yet built — honest list", plus notes in
 the agent workspace and voice-settings drawers):
 
 - Wake word "Hey Unique" + live alarm behaviour — Phase 7.
-- Four studios (Document, Media, Islamic, Game) + Study Studio
-  content features — Phase 8.
+- ~~Four studios (Document, Media, Islamic, Game) + Study Studio
+  content features — Phase 8.~~ **Built in Phase 8 (2026-11-30)** —
+  the list entry is struck through, not deleted: the studios, Study
+  Studio, map additions and Side Browser above are the Phase 8
+  delivery. Voice `open_studio` opens them live (see
+  `documentation/voice.md`).
 - Integration actions beyond drafts — Phase 9. (The Integrations
   panel already honestly shows `needs-credentials` until then.)
 - Per-person encrypted API-key store — open Phase 9 decision; keys

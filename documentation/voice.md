@@ -289,10 +289,12 @@ UNIQUE" — the Phase 4 name-invocation rule, now for voice turns too),
 stop. A command executes its action and is spoken as a confirmation;
 the brain is never called for it, so a command can never produce a
 second, chatted reply. A name merely mentioned mid-sentence ("Tell
-UNICA I said hello") is not a command. Studios and Study Studio are
-Phase 8 screens — the router still returns the action, and the PWA
-shows the honest "comes in Phase 8" note instead of faking a screen.
-All matching runs on the normalised transcript (see the
+UNICA I said hello") is not a command. **Phase 8 (2026-11-30): the
+`open_studio` command is LIVE for every target** — document, media,
+islamic, game and study now open their real Phase 8 screens
+(`voice/commands.py:open_studio_event`, `available: true`); the old
+"arrives in Phase 8" note is gone. All matching runs on the
+normalised transcript (see the
 normalisation section under Wake word above) — the canonical
 phrasings and Whisper's variants of them route identically, and an
 unrecognised utterance falls through to the brain instead of
