@@ -412,6 +412,70 @@ on, 409 (integrations only, unchanged).
   conflicting write is stored as `conflicted` (HTTP 409) until the
   owner resolves it explicitly.
 
+## Phase 9 additions (Master Plan 2 v3, §16/§17/§23; supplement §2/§5)
+
+- **Per-person encrypted API keys** (`security/api_keys.py`,
+  `database.models.ApiKey`, `/api/v1/api-keys/*`): one AES-256-GCM
+  row per (owner, provider) — the eight integrations + `gemini`.
+  Masked listings only; values never in the DB, logs or responses.
+  Resolution order is stored-key-first, environment-second
+  (`integrations/base.py: bind_key_resolver`). Master Lock gates
+  mutations (423); agent contexts are refused outright (403).
+  Account deletion removes the stored keys with the account.
+- **Versioned security status** (`GET /api/v1/security/status`):
+  Master Lock state + Emergency Stop availability + live session
+  counts + audit summary (total + 5 most recent) + the full
+  per-agent permission matrix + honest biometric state
+  (`platform_authenticator: "not-checked"` — only the browser can
+  probe it). `GET /api/v1/security/audit` is the versioned audit
+  view; `DELETE /api/v1/security/sessions/{id}` revokes a session
+  from the security surface (alias of `DELETE
+  /api/v1/sessions/{id}`).
+- **Tool registry endpoint** (`GET /api/v1/tools`, supplement §5):
+  every tool with name, purpose, input/output schema, permission
+  requirement, timeout and test case. Enforcement stays on the call
+  path (`POST /api/v1/controller/tools/{tool}/call`): an agent
+  without the tool's permission is blocked with 403 + a
+  `tool.denied` audit row; `run_code` is owner-only; every call,
+  denial, failure and timeout is audited. The registry itself is
+  unchanged (`agents/tool_registry.py`) — Phase 9 only exposes it
+  on the versioned surface.
+- **Model provider registry** (`providers/`, `GET
+  /api/v1/providers*`, supplement §2): common interface (already
+  `core_brain/providers/base.py`), registry, config, model
+  selection, usage tracking, failure fallback to available +
+  authorised alternatives only. The mock is never an implicit
+  fallback. No provider capability is claimed unverified —
+  `describe()` reports only declared capabilities + configured-ness.
+- **Privacy export + deletion scan** (`security/privacy.py`,
+  `GET /api/v1/privacy/export`, `GET
+  /api/v1/privacy/deletion/scan`): see
+  `documentation/privacy.md`. The deletion flow itself is
+  unchanged (`/api/v1/account/delete/*`); the stored-key rows are
+  now counted in its deleted summary. The export also lists the
+  owner's pending integration drafts, honestly labelled in-memory
+  (dropped on restart) — never executed by exporting.
+- **Camera privacy (T-20, v3 §15)** (`frontend/app.js`
+  `openCamera`, top-bar **Camera** button): the camera opens only
+  when the user taps Start (`getUserMedia({video: true, audio:
+  false})`, browser permission each time). The video element is
+  mounted but INVISIBLE (1×1, opacity 0, `aria-hidden`) — the
+  user's own picture never shows on screen; only the "📷 کیمرہ
+  لائیو" label and the Stop button are visible while it runs. The
+  camera stops on Stop, on drawer close/change, and when the tab is
+  hidden (ported from the old app's camera-look rule — it must
+  never run without its visible LIVE indicator). There is NO
+  capture path in this phase: no canvas, no MediaRecorder, no
+  photo/video save or upload. Saving or uploading would need the
+  user's explicit permission first, and that step is not built yet
+  — stated in the drawer itself.
+- **Backup & recovery (T-38)** is unchanged code
+  (`security/backup.py`, `/api/security/backup` +
+  `/api/security/restore`) — Phase 9 re-verifies the round trip on
+  the versioned surface instead of rebuilding it: backup → wipe →
+  restore (merge) returns the data intact; a restore with the wrong
+  backup id is refused; restore refuses under the Master Lock (423).
+
 ## Files
 
 - `security/permissions.py` — permission set, capability map,
@@ -440,4 +504,11 @@ on, 409 (integrations only, unchanged).
 - `frontend/app.js` / `index.html` / `styles.css` — Security drawer
   (Master Lock button, audit trail, backup/restore, permissions
   matrix, biometric status), lock banner, close-all via the new
-  endpoint
+  endpoint. Phase 9 adds the drawer's **API keys** section (store /
+  rotate / delete per provider, masked only) and the top bar's
+  **Privacy** drawer (export, retention, deletion flow).
+- `providers/registry.py` — model provider registry (supplement §2):
+  config, model selection, usage tracking, authorised-only fallback.
+- `security/api_keys.py` — per-person encrypted API-key store
+  (Phase 9). `security/privacy.py` — full privacy export +
+  post-deletion scan (Phase 9).

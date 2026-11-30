@@ -51,7 +51,7 @@ offline.** Each does its own separate job.
 - Postgres support is real code (SQLAlchemy dialect, `pool_pre_ping`
   so a sleeping free-tier server's stale connections are detected,
   small pool for Neon's free limits, Postgres-compiled DDL for all
-  15 tables) — but it is **tested against SQLite in this VM plus
+  16 tables) — but it is **tested against SQLite in this VM plus
   SQLAlchemy dialect compilation**. There is **no live Postgres
   server in this VM**, so no live Postgres test is claimed. Live
   Neon verification needs the owner's Neon account + a live test run

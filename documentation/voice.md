@@ -272,8 +272,7 @@ off) + shown as a notification. Firing is idempotent — a fired alarm
 is never returned again, and each due alarm is re-read just before it
 is marked fired so two pollers cannot fire it twice. Storage: one
 row per alarm in the per-user `preferences` table (key `alarm.<id>`,
-JSON value) — no table of its own, so the schema stays at 15 tables
-and a pre-Phase-7 database needs no migration; alarms are local to
+JSON value) — no table of its own, so alarms need no migration of their own (the schema grew to 16 tables in Phase 9, when the per-person API-key store added its table with the v3 migration); alarms are local to
 this database and are not synced. While the Master Lock is on, firing
 waits (423) and the alarm fires on the next check after unlock.
 **Honest limit: an alarm fires ONLY while the laptop is on and the

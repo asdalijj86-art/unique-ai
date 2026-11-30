@@ -31,6 +31,15 @@ returned by the API. Phase 13 adds an encrypted secrets store; until
 then the environment is the only source. Set them in the server's
 environment (or `.env`, which is gitignored — see `.env.example`).
 
+> **Phase 9 update (Master Plan 2 v3, §16/§17):** the sentence above
+> is now history. The per-person encrypted API-key store is WIRED
+> (`security/api_keys.py`, one encrypted row per owner + provider,
+> AES-256-GCM via `security/memory_encryption.py`). The store is the
+> FIRST source; environment variables are only the documented legacy
+> fallback for providers with no stored key. The table below still
+> lists the env vars, because they are the fallback names — and two
+> of them are deliberately NOT mapped to the store (see below).
+
 | Integration | Env var(s) | Where it comes from |
 |---|---|---|
 | WhatsApp | `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID` | Meta for Developers → your WhatsApp app → API Setup |
@@ -183,6 +192,79 @@ JSON with a real example per action). No dead buttons, no fake
 - `tests/test_integrations.py` — 27 tests (registry, statuses,
   stubbed live probes, draft → confirm, API auth/errors, Gmail
   boundary, dashboard markers).
+
+## Phase 9 — per-person encrypted API keys (Master Plan 2 v3, §16/§17)
+
+The store Phase 8's report left as "still not wired (Phase 9
+decision)" is wired now. One encrypted row per (owner, provider) in
+the `api_keys` table (the 16th table — the Phase 8 "15-table pin"
+was a Phase 8 scope statement, not a plan rule).
+
+- **Providers:** the eight integrations + `gemini` (the model
+  provider). Any other provider name is refused, never stored.
+- **Encryption:** AES-256-GCM, reused from
+  `security/memory_encryption.py` (master key from
+  `UNIQUE_AI_MEMORY_KEY` only, never in the database). A missing or
+  invalid master key fails loudly (503) — a key is never stored in
+  plaintext.
+- **Masked only:** listings carry `••••` + last 4 characters (the
+  hint is stored at write time, so listing never decrypts). Key
+  values never appear in the database, logs, or API responses.
+  Decryption happens only inside `security/api_keys.py`, only to
+  hand the value to a provider client at call time.
+- **Resolution order:** stored per-person key first, environment
+  variable second. Implemented as a request-bound resolver
+  (`integrations/base.py: bind_key_resolver`) — it never leaks
+  across requests, and with no resolver bound the behaviour is
+  exactly the old env-only behaviour.
+- **Not mapped (deliberately):** `WHATSAPP_PHONE_NUMBER_ID` is an
+  identifier, not a secret; `YOUTUBE_API_KEY` is a read-only,
+  non-account-scoped key. Both stay environment-only. The stored
+  per-person YouTube key is the OAuth access token.
+- **Master Lock:** key store / rotate / delete refuse with 423 while
+  locked. Agent contexts are refused outright (403) on every key
+  endpoint. Every store / rotate / delete is audited
+  (`api_key.stored` / `api_key.rotated` / `api_key.deleted`).
+- **Account deletion** removes the stored keys with the account
+  (see `documentation/privacy.md`).
+- **Dashboard:** Security drawer → "API keys" section (provider
+  picker, paste the key, Save / replace, Rotate, Delete per key).
+
+## Phase 9 — the versioned surface (`/api/v1/integrations/*`)
+
+The Phase 3 dashboard uses the versioned surface; the unversioned
+`/api/integrations/*` routes are unchanged (Plan 1). Behaviour is
+identical, plus the per-person key resolver bound on every call.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/v1/integrations` | All eight + honest-status note |
+| GET | `/api/v1/integrations/{name}` | Detail (credentials, workflows, last test) |
+| POST | `/api/v1/integrations/{name}/test` | One live connection test |
+| POST | `/api/v1/integrations/{name}/read` | A read-only workflow |
+| POST | `/api/v1/integrations/{name}/draft` | Step 1: create a draft (executes nothing) |
+| POST | `/api/v1/integrations/{name}/confirm` | Step 2: execute a draft |
+| GET | `/api/v1/integrations/{name}/drafts` | The owner's drafts for that integration |
+| GET | `/api/v1/api-keys` | Stored keys, masked (+ per-provider stored flags) |
+| POST | `/api/v1/api-keys` | Store a key (`{provider, value}`) → masked row |
+| POST | `/api/v1/api-keys/{provider}/rotate` | Replace a stored key, stamped rotated |
+| DELETE | `/api/v1/api-keys/{provider}` | Delete a stored key (env fallback resumes) |
+
+## Phase 9 — model providers (`/api/v1/providers/*`, supplement §2)
+
+The `providers/` package wraps the existing `core_brain/providers`
+(mock + Gemini) — a registry, config, model selection, usage
+tracking and failure fallback, not a rebuild. `GET
+/api/v1/providers` lists every provider with model, capabilities,
+configured-ness and key source (per-person-store / environment /
+none) — never a key value. `POST /api/v1/providers/chat` answers
+through the primary and falls back ONLY to providers that are
+available AND authorised; the mock is never an implicit fallback
+(unless the operator explicitly lists it in
+`UNIQUE_AI_FALLBACK_PROVIDERS`). When no fallback is available the
+caller gets the honest provider error (502), never a fabricated
+answer. Usage counters are per app instance (they reset on
+restart) — see `GET /api/v1/providers/usage`.
 
 ## What is UNTESTED (honest)
 
