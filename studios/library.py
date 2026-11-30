@@ -195,14 +195,17 @@ def ask_from_sources(question: str, book_id: str | None = None) -> dict:
         }
     lines: list[str] = []
     citations: list[str] = []
+    line_citation: dict[str, str] = {}
     for book in books:
         for page in book.get("pages", []):
             text = str(page.get("text", "")).strip()
             if text:
                 lines.append(text)
-                citations.append(
-                    f"{book.get('title', book.get('id'))}, page {page.get('page')}"
-                )
+                cit = (f"{book.get('title', book.get('id'))}, "
+                       f"page {page.get('page')}")
+                citations.append(cit)
+                # First page wins if the same text repeats.
+                line_citation.setdefault(text, cit)
     if not lines:
         return {
             "answered": False,
@@ -212,7 +215,16 @@ def ask_from_sources(question: str, book_id: str | None = None) -> dict:
         }
     result = answer_from_source(question, lines, citation="; ".join(citations[:3]))
     if result.get("answered"):
-        # Attach the page citation of the quoted line(s).
+        # Cite the pages the quoted lines actually come from — not the
+        # book's first pages. A citation naming the wrong page is a
+        # false citation.
+        matched: list[str] = []
+        for quote in result.get("quotes", []):
+            cit = line_citation.get(quote)
+            if cit and cit not in matched:
+                matched.append(cit)
+        if matched:
+            result["citation"] = "; ".join(matched)
         result["book_id"] = books[0].get("id")
     else:
         result["book_id"] = books[0].get("id")
