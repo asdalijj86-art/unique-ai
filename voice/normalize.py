@@ -30,6 +30,16 @@ variance class — every observed mangling of the names keeps the
 while the verb constructions ("کو بلاؤ", "سے بات کرنی ہے", the alarm
 time words) still have to match, so a mere mention never routes.
 
+Voice-routing fix (2026-11-30, Whisper ``small``): three fresh live
+rounds measured the same utterances again — "علرم" (ع for ا) on 3/3
+valid rounds, so it joins the alarm-token fixes below; the wake
+phrase came back as English "He unique" on 3/3 (the Hey/He
+homophone — handled in ``voice/wakeword.py``, not here) and once as
+"ہی یونی". One-off single-letter manglings that gain nothing on the
+strict live bar ("نگا" for "لگا", "لگات", "باک" for "بات") are
+deliberately NOT added — a fixed list of measured variants, never a
+fitted one.
+
 Exact-substring matching on the raw transcript therefore misses real
 commands, so every transcript is normalised ONCE, here, before
 wake-word detection (``voice/wakeword.py``) and voice-command parsing
@@ -95,6 +105,11 @@ _STRIP_RE = re.compile("[\u064b-\u0652\u0670\u0640\u200c\u200d]")
 _TOKEN_FIXES = {
     "آلرم": "الارم",  # Whisper drops the second alef of الارم
     "الرم": "الارم",  # same, after آ -> ا normalisation
+    "علرم": "الارم",  # Whisper renders the first alef as ع (voice-routing
+    # fix, 2026-11-30: measured with Whisper `small` on 3/3 valid live
+    # rounds + the identical-audio comparison — "علرم لگا دو ..." every
+    # time; without it the alarm trigger never fires and the command is
+    # silence instead of a clarification question)
     "یونکا": "یونیکا",  # Whisper drops the ی of یونیکا
     "یونک": "یونیک",  # Whisper drops the final ی of یونیک
     "سبہ": "صبح",  # Whisper renders ح as ہ
