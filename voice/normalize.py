@@ -110,6 +110,10 @@ _TOKEN_FIXES = {
     # rounds + the identical-audio comparison — "علرم لگا دو ..." every
     # time; without it the alarm trigger never fires and the command is
     # silence instead of a clarification question)
+    "اللرم": "الارم",  # Whisper renders the second alef as ل ("اللرم",
+    # voice-routing fix round 2, 2026-11-30: small5fix R2 U3 — the
+    # trigger never fired, so the alarm was silence, not even a
+    # clarification question)
     "یونکا": "یونیکا",  # Whisper drops the ی of یونیکا
     "یونک": "یونیک",  # Whisper drops the final ی of یونیک
     "سبہ": "صبح",  # Whisper renders ح as ہ
