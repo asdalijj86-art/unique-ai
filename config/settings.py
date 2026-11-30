@@ -86,6 +86,18 @@ class Settings:
             str(Path.home() / ".unique-ai" / "workspaces"),
         )
     )
+    # --- Studios + Study Studio (Master Plan 2 v3, Phase 8, §12/§13) ---
+    # Where per-user studio files live (documents, media, games, study
+    # exams — real files on disk + a JSON index per studio, NO new DB
+    # table: the 15-table pin in test_postgres_ddl_compiles_for_all_tables
+    # forbids one). OUTSIDE the repo, never committed.
+    # Override with UNIQUE_AI_STUDIO_DIR (tests point it at a tmp dir).
+    studio_dir: str = field(
+        default_factory=lambda: os.environ.get(
+            "UNIQUE_AI_STUDIO_DIR",
+            str(Path.home() / ".unique-ai" / "studios"),
+        )
+    )
     # --- WebAuthn biometrics (Phase 13, plan §12) ---
     # Relying-party id: the hostname the authenticator binds the key
     # to. "localhost" is correct for the desktop app served on
