@@ -813,15 +813,22 @@ def test_library_catalog_and_honest_empty_store(client):
     ).json()
     assert "9" in catalog["classes"] and "12" in catalog["classes"]
     assert catalog["portal_url"] == "https://pctb.punjab.gov.pk/E-Books"
-    assert catalog["seeded_books"] == []  # nothing seeded — see provenance
+    assert catalog["seeded_books"], "store is seeded now — see library-fix report §7"
+    seeded_ids = {b["id"] for b in catalog["seeded_books"]}
     books = client.get(
         "/api/v1/study/library/books?class_label=9", headers=owner
     ).json()["books"]
     assert books, "class 9 must have books in the catalog"
     assert all(b["class"] == "9" for b in books)
-    # Honest: no book has source text yet.
-    assert all(b["source_text_available"] is False for b in books)
-    assert all(b["pages_seeded"] == 0 for b in books)
+    # Honest per book: a seeded class-9 book reports text available with
+    # pages seeded; an unseeded one still reports none.
+    for b in books:
+        if b["id"] in seeded_ids:
+            assert b["source_text_available"] is True
+            assert b["pages_seeded"] > 0
+        else:
+            assert b["source_text_available"] is False
+            assert b["pages_seeded"] == 0
     subjects = {b["subject"] for b in books}
     assert "بیالوجی" in subjects and "ریاضی" in subjects
 
