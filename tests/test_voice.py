@@ -557,7 +557,15 @@ def test_voice_status_owner_payload(client):
     assert "no API key" in providers["gemini-tts"]["note"]
     assert providers["piper-tts"]["role"] == "local-fallback"
     assert data["stt"]["provider"] == "faster-whisper"
-    assert data["stt"]["model"] == "small"
+    # The STT model follows the live resource profile (T-9): "small"
+    # on standard/high, "tiny" on low — so pin the model the live
+    # profile selects, not a fixed value. Under full-suite memory
+    # pressure the profile measures low and the model is "tiny"
+    # (Phase 13 full-suite run); the shipped default on a standard
+    # profile is still "small".
+    from performance.profiles import describe_profile, select_whisper_model
+
+    assert data["stt"]["model"] == select_whisper_model(describe_profile()["profile"])
     assert data["vad"]["type"] == "energy-based"
     assert data["transport"]["audio_format"] == "16 kHz mono PCM16"
     personas = {p["name"]: p for p in data["personas"]}

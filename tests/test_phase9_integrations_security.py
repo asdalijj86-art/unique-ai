@@ -809,7 +809,11 @@ def test_no_secrets_in_client_code():
             assert value not in (repo / rel).read_text(encoding="utf-8"), rel
     for rel in ("frontend/app.js", "frontend/index.html", "frontend/sw.js"):
         text = (repo / rel).read_text(encoding="utf-8")
-        assert "sk-" not in text, rel  # no OpenAI-style key literal
+        # No OpenAI-style key literal: "sk-" plus a long token. A bare
+        # "sk-" substring scan is a false positive — the Phase 13
+        # frontend legitimately contains the word "task-manager"
+        # ("ta[sk-]manager"), which is not a key.
+        assert not re.search(r"sk-[A-Za-z0-9]{20,}", text), rel
         assert "AIza" not in text, rel  # no Google API-key literal
         assert not re.search(r"(api[_-]?key|secret)\s*=\s*['\"][A-Za-z0-9_\-]{16,}['\"]", text), rel
 

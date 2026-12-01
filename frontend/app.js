@@ -1936,7 +1936,7 @@
 
   function openCamera() {
     openNamedDrawer("camera", "Camera", function (body) {
-      phase3Note(body, "Your camera opens only when you tap Start, and only for this session. Your picture NEVER shows on screen: the video element is mounted but invisible (1×1, fully transparent) — only the “📷 کیمرہ لائیو” label and the Stop button are visible. No photo or video is saved or uploaded in this version — there is no capture path at all. Saving or uploading now has a permission gate (see below): a photo or video may only be saved when you have explicitly allowed it, and any future capture must pass that gate first.");
+      phase3Note(body, "Your camera opens only when you tap Start, and only for this session. Your picture NEVER shows on screen: the video element is mounted but invisible (1×1, fully transparent) — only the “📷 کیمرہ لائیو” label and the Stop button are visible. No photo or video is saved or uploaded in this version — there is no capture path at all. Saving or uploading now has a permission gate (see below): a photo or video may only be saved with your explicit permission first, and any future capture must pass that gate first.");
       /* Hidden preview — the video element exists so the stream has
          somewhere to go, and is never rendered (see stopCamera). */
       var video = document.createElement("video");
