@@ -28,6 +28,10 @@ class VoiceSettings:
     rate: float = 1.0
     volume: float = 1.0
     pitch: float = 1.0
+    # Phase 13 (re-audit item 76): discrete mute control. When muted
+    # the TTS path produces no audio at all (see voice/service.py) —
+    # it is not a volume of 0, it is "do not speak".
+    muted: bool = False
 
     @property
     def voice_id(self) -> str:
@@ -44,6 +48,7 @@ class VoiceSettings:
             f"{prefix}.rate": repr(self.rate),
             f"{prefix}.volume": repr(self.volume),
             f"{prefix}.pitch": repr(self.pitch),
+            f"{prefix}.muted": "true" if self.muted else "false",
         }
 
 
@@ -55,6 +60,30 @@ def validate_settings(rate: float, volume: float, pitch: float) -> None:
         raise ValueError(f"volume must be between {VOLUME_MIN} and {VOLUME_MAX}.")
     if not (PITCH_MIN <= pitch <= PITCH_MAX):
         raise ValueError(f"pitch must be between {PITCH_MIN} and {PITCH_MAX}.")
+
+
+def parse_muted(raw: str | None) -> bool | None:
+    """Parse a stored mute value; ``None`` when absent or unparseable.
+
+    Accepts true/false, 1/0, yes/no, on/off (any case). A corrupt
+    row returns ``None`` so the caller keeps the default — a bad
+    preference must never break voice.
+    """
+    if raw is None:
+        return None
+    lowered = str(raw).strip().lower()
+    if lowered in ("true", "1", "yes", "on"):
+        return True
+    if lowered in ("false", "0", "no", "off"):
+        return False
+    return None
+
+
+def is_muted(persona: str, prefs: dict[str, str] | None = None) -> bool:
+    """Whether ``persona`` is muted per stored preferences."""
+    definition = get_persona(persona)
+    muted = parse_muted((prefs or {}).get(f"voice.{definition.name}.muted"))
+    return bool(muted)
 
 
 def load_voice_settings(persona: str, prefs: dict[str, str] | None = None) -> VoiceSettings:
@@ -87,4 +116,11 @@ def load_voice_settings(persona: str, prefs: dict[str, str] | None = None) -> Vo
                 volume = value
             else:
                 pitch = value
-    return VoiceSettings(persona=definition.name, rate=rate, volume=volume, pitch=pitch)
+    muted = parse_muted(prefs.get(f"{prefix}.muted"))
+    return VoiceSettings(
+        persona=definition.name,
+        rate=rate,
+        volume=volume,
+        pitch=pitch,
+        muted=bool(muted),
+    )

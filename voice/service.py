@@ -11,6 +11,17 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 
 from personalities.definitions import get_persona, list_personas
+from voice.expressions import (
+    EMOTIONS,
+    ExpressionMachine,
+    emotion_for_message,
+)
+from voice.lipsync import (
+    build_viseme_timeline,
+    estimate_duration_s,
+    timeline_duration_s,
+    timeline_to_jsonable,
+)
 from voice.offline import describe_offline
 from voice.session import AnswerFn, CommandFn, VoiceSession
 from voice.settings import VoiceSettings, load_voice_settings, validate_settings
@@ -57,6 +68,8 @@ class VoiceService:
                     "rate": settings.rate,
                     "volume": settings.volume,
                     "pitch": settings.pitch,
+                    # Phase 13 (re-audit item 76): discrete mute control.
+                    "muted": settings.muted,
                 }
             )
         return {
@@ -113,6 +126,7 @@ class VoiceService:
         rate: float | None = None,
         volume: float | None = None,
         pitch: float | None = None,
+        muted: bool | None = None,
     ) -> VoiceSettings:
         """New effective settings after applying the given overrides.
 
@@ -120,11 +134,14 @@ class VoiceService:
         persists ``settings.to_prefs()`` through the preferences table.
         """
         current = load_voice_settings(persona, prefs)
+        if muted is not None and not isinstance(muted, bool):
+            raise ValueError("'muted' must be true or false.")
         new = VoiceSettings(
             persona=current.persona,
             rate=rate if rate is not None else current.rate,
             volume=volume if volume is not None else current.volume,
             pitch=pitch if pitch is not None else current.pitch,
+            muted=muted if muted is not None else current.muted,
         )
         validate_settings(new.rate, new.volume, new.pitch)
         return new
@@ -169,9 +186,91 @@ class VoiceService:
     async def synthesize(
         self, settings: VoiceSettings, text: str
     ) -> AsyncGenerator[tuple[str, str, bytes], None]:
-        """Yield ``(provider, media_type, audio_chunk)`` — see TTSService."""
+        """Yield ``(provider, media_type, audio_chunk)`` — see TTSService.
+
+        Phase 13 (re-audit item 76): when ``settings.muted`` is true
+        this yields nothing and calls no provider — muted means no
+        audio output path at all, not silence from a provider.
+        """
+        if settings.muted:
+            return
         async for provider, media_type, chunk in self.tts.synthesize(settings, text):
             yield provider, media_type, chunk
+
+    async def synthesize_with_lipsync(
+        self,
+        settings: VoiceSettings,
+        text: str,
+        emotion: str | None = None,
+    ) -> dict:
+        """Synthesise ``text`` and return audio + lip-sync metadata.
+
+        Returns ``{"provider", "media_type", "audio", "muted",
+        "visemes", "duration_s", "emotion", "expression"}`` where
+        ``audio`` is the concatenated audio bytes, ``visemes`` is the
+        JSON-serialisable timeline from ``voice/lipsync.py``, and
+        ``expression`` is the target facial pose for the reply (from
+        ``emotion`` when given, else the message sentiment, else the
+        persona default — see ``voice/expressions.py``).
+
+        When muted: no provider is called, ``audio`` is empty,
+        ``provider`` is ``None``, and the viseme timeline is empty
+        (a muted reply has no mouth to move). The expression is still
+        returned, so the face can react silently.
+        """
+        resolved_emotion = emotion or emotion_for_message(
+            text, settings.persona
+        )
+        if resolved_emotion not in EMOTIONS:
+            raise ValueError(f"Unknown emotion {resolved_emotion!r}.")
+        expression = EMOTIONS[resolved_emotion].to_dict()
+        if settings.muted:
+            return {
+                "provider": None,
+                "media_type": None,
+                "audio": b"",
+                "muted": True,
+                "visemes": [],
+                "duration_s": 0.0,
+                "emotion": resolved_emotion,
+                "expression": expression,
+            }
+        provider: str | None = None
+        media_type: str | None = None
+        audio = bytearray()
+        async for prov, mtype, chunk in self.tts.synthesize(settings, text):
+            if provider is None:
+                provider, media_type = prov, mtype
+            audio += chunk
+        frames = build_viseme_timeline(text, rate=settings.rate)
+        return {
+            "provider": provider,
+            "media_type": media_type,
+            "audio": bytes(audio),
+            "muted": False,
+            "visemes": timeline_to_jsonable(frames),
+            "duration_s": timeline_duration_s(frames),
+            "emotion": resolved_emotion,
+            "expression": expression,
+        }
+
+    def new_expression_machine(
+        self, persona: str | None = None, emotion: str | None = None
+    ) -> ExpressionMachine:
+        """A fresh facial-expression machine for a conversation.
+
+        Starts at ``emotion`` when given, else the persona default
+        (UNICA warm, UNIQUE neutral), else neutral.
+        """
+        if emotion is not None:
+            return ExpressionMachine(emotion)
+        if persona:
+            from voice.expressions import PERSONA_DEFAULT_EMOTION
+
+            return ExpressionMachine(
+                PERSONA_DEFAULT_EMOTION.get(persona.strip().lower(), "neutral")
+            )
+        return ExpressionMachine("neutral")
 
     # -- conversation sessions ------------------------------------------
 

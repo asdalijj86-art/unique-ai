@@ -17,7 +17,12 @@ Real voice conversation system:
 - :mod:`voice.session` — the conversation loop state machine:
   listen → transcribe → brain → speak, with barge-in interruption.
 - :mod:`voice.settings` — per-persona speed / volume / pitch settings,
-  persisted through the preferences table by the API layer.
+  persisted through the preferences table by the API layer, plus the
+  Phase 13 discrete ``muted`` control (muted = no audio output path).
+- :mod:`voice.lipsync` — Phase 13: deterministic grapheme-to-viseme
+  timeline (Urdu + English) returned as metadata alongside TTS audio.
+- :mod:`voice.expressions` — Phase 13: facial-expression state
+  machine (emotion -> brow/eyes/mouth/head pose, keyword sentiment).
 
 No robotic placeholder audio is used anywhere: synthesis always comes
 from a real provider, and when no provider can serve, the API answers
