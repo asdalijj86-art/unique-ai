@@ -209,13 +209,15 @@ stub can never be reported as a measured installer.
 | Windows unpacked (`dist/win-unpacked`) | 286.5 MB | measured |
 | macOS zip (`UNIQUE AI-1.0.0-mac.zip`) | 103.6 MB | measured |
 | Electron `node_modules` (build-time only) | 348.6 MB | measured |
-| Repo checkout (with all `dist/` builds) | 2.2 GB | measured |
+| Repo checkout (with all `dist/` builds) | 2.1 GB | measured |
 | Optional voice models (Whisper `base` ~145 MB) | ~145 MB | documented (`voice/stt.py`), NOT downloaded here |
 | Full offline models | — | untested (no model packs downloaded in this VM) |
 | Post-update storage | — | untested (no update cycle run on any build here) |
 | Windows 11 installed size | — | untested (needs a real Windows 11 install) |
 | macOS installed size | — | untested (needs a real Mac install) |
 | Windows 11 download package (NSIS) | — | untested (installer cannot be built here — see §4) |
+
+Sizes above are apparent sizes (bytes). `du -sh` on-disk figures read slightly higher because of block allocation (repo 2.2G, Electron `node_modules` 370M) — same files, different accounting.
 
 The §21 <1 GB base-install target is a TARGET, not a guarantee
 (amendments §C V3-4 — still awaiting the user's confirmation as a

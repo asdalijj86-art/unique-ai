@@ -25,7 +25,7 @@
 
 | Piece | Size |
 |---|---|
-| Electron `node_modules` (build-time) | 349 MB |
+| Electron `node_modules` (build-time) | 348.6 MB (apparent size) |
 | Packaged app `dist/linux-unpacked/` | 278 MB (Electron ~180 MB + app source ~88 MB + vendored MapLibre) |
 | Linux AppImage (`UNIQUE AI-1.0.0.AppImage`) | 108 MB |
 | Windows unpacked (`dist/win-unpacked/`) | 287 MB |
