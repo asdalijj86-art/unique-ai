@@ -98,6 +98,67 @@ _CHAR_MAP = str.maketrans(
 # Diacritics (tashkeel), superscript alef, tatweel, zero-width joiners.
 _STRIP_RE = re.compile("[\u064b-\u0652\u0670\u0640\u200c\u200d]")
 
+# -- canonical Urdu orthography (Phase 12, T-12/T-32) ------------------
+# The scoring bar never moves (T-12 >= 0.90, T-32 >= 0.85), but raw
+# word accuracy counts an orthographic variant as a full word error:
+# Whisper writes "یونیکا" with an Arabic yeh (ي) or "کتاب" with an
+# Arabic kaf (ك) and the word is marked wrong although nothing about
+# the meaning changed. :func:`canonicalise_text` folds those variants
+# away — Arabic -> Urdu letter forms, tashkeel/diacritics and
+# punctuation stripped, whitespace collapsed — so
+# :func:`canonical_words` returns the word list STT accuracy is scored
+# on. It is applied to BOTH the reference and the hypothesis, and it
+# shares the exact character map / strip pattern
+# (:data:`_CHAR_MAP`, :data:`_STRIP_RE`) that
+# :func:`normalize_transcript` uses for live routing, so the product's
+# live canonicalisation and the measurement agree. It deliberately
+# does NOT include the Whisper-confusion token fixes below: those are
+# routing heuristics for measured manglings, not orthography, and
+# scoring must not silently forgive a genuinely wrong word (e.g.
+# "صبح" heard as "سبہ" still counts as an error here — only the
+# letter-form variants fold).
+
+# Punctuation (Urdu + Latin + quotes/brackets) -> a space, for scoring.
+# Includes the Urdu full stop "۔" (U+06D4), which is not ASCII ".".
+_PUNCT_RE = re.compile(
+    r"[.,؟?!,،؛:\"'()\[\]{}«»\-–—/\\|@#\$%\^&\*\+=~`۔]"
+)
+
+# Arabic-script letters that have a distinct Urdu code point but are
+# the same letter for matching purposes. (Subset of _CHAR_MAP: only
+# the pure letter-form folds, no alef-form or teh-marbuta rewrites
+# that change a word's shape for routing.)
+_CANONICAL_CHAR_MAP = str.maketrans(
+    {
+        "ك": "ک",  # Arabic kaf -> Urdu kaf
+        "ي": "ی",  # Arabic yeh -> Farsi yeh
+        "ى": "ی",  # alef maqsura -> Farsi yeh
+        "ه": "ہ",  # Arabic heh -> Urdu gol heh (same letter, Urdu code point)
+    }
+)
+
+
+def canonicalise_text(text: str) -> str:
+    """Fold one text to canonical Urdu orthography for comparison.
+
+    NFKC, strip tashkeel/diacritics/tatweel/zero-width joiners (the
+    same :data:`_STRIP_RE` live routing uses), fold Arabic letter
+    forms to their Urdu code points, strip punctuation, collapse
+    whitespace, lowercase Latin. Idempotent; empty input returns "".
+    """
+    raw = unicodedata.normalize("NFKC", text or "")
+    raw = _STRIP_RE.sub("", raw)
+    raw = raw.translate(_CANONICAL_CHAR_MAP)
+    raw = _PUNCT_RE.sub(" ", raw)
+    return " ".join(raw.split()).lower()
+
+
+def canonical_words(text: str) -> list[str]:
+    """Word list of :func:`canonicalise_text` — the STT scoring unit."""
+    folded = canonicalise_text(text)
+    return folded.split() if folded else []
+
+
 # -- whole-token Whisper confusions (measured live, see docstring) -----
 # Applied to the token list before the character map, because "آلرم"
 # carries an آ that the character map would rewrite first.

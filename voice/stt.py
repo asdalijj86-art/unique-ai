@@ -71,7 +71,7 @@ class Transcription:
     duration_seconds: float | None = None
 
 
-def _transcribe_with_language_rule(model, target) -> Transcription:
+def _transcribe_with_language_rule(model, target, initial_prompt: str | None = None) -> Transcription:
     """Transcribe once with auto-detection, then repair the one
     failure mode measured in this VM (see ``documentation/voice.md``
     for the numbers):
@@ -88,7 +88,10 @@ def _transcribe_with_language_rule(model, target) -> Transcription:
       first pass.
     """
     with _MODEL_LOCK:
-        segments, info = model.transcribe(target, language=None)
+        kwargs: dict = {}
+        if initial_prompt:
+            kwargs["initial_prompt"] = initial_prompt
+        segments, info = model.transcribe(target, language=None, **kwargs)
         text = "".join(segment.text for segment in segments).strip()
         language = info.language
         probability = info.language_probability
@@ -98,7 +101,7 @@ def _transcribe_with_language_rule(model, target) -> Transcription:
             or (probability or 0.0) < 0.6
         )
         if needs_retry:
-            segments2, _info2 = model.transcribe(target, language="ur")
+            segments2, _info2 = model.transcribe(target, language="ur", **kwargs)
             text2 = "".join(segment.text for segment in segments2).strip()
             if text2:
                 return Transcription(
@@ -167,7 +170,8 @@ class WhisperSTT:
         except STTUnavailable:
             return False
 
-    def transcribe_pcm(self, pcm: bytes, sample_rate: int = SAMPLE_RATE) -> Transcription:
+    def transcribe_pcm(self, pcm: bytes, sample_rate: int = SAMPLE_RATE,
+                       initial_prompt: str | None = None) -> Transcription:
         """Transcribe raw 16-bit mono PCM audio."""
         if sample_rate != SAMPLE_RATE:
             raise STTUnavailable(
@@ -181,13 +185,16 @@ class WhisperSTT:
         except Exception as exc:  # pragma: no cover - numpy ships with faster-whisper
             raise STTUnavailable(f"numpy is required for PCM transcription: {exc}") from exc
         audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-        return _transcribe_with_language_rule(model, audio)
+        return _transcribe_with_language_rule(model, audio, initial_prompt)
 
-    def transcribe_bytes(self, audio: bytes, suffix: str = ".mp3") -> Transcription:
+    def transcribe_bytes(self, audio: bytes, suffix: str = ".mp3",
+                         initial_prompt: str | None = None) -> Transcription:
         """Transcribe encoded audio bytes (MP3, WAV, ...).
 
         faster-whisper decodes through its own audio reader, so no
-        external decoder is needed.
+        external decoder is needed. ``initial_prompt`` (Phase 12 probe)
+        is passed through to faster-whisper unchanged; None means no
+        prompt, exactly as before.
         """
         if not audio:
             return Transcription(text="")
@@ -196,17 +203,17 @@ class WhisperSTT:
             handle.write(audio)
             path = handle.name
         try:
-            return _transcribe_with_language_rule(model, path)
+            return _transcribe_with_language_rule(model, path, initial_prompt)
         finally:
             try:
                 os.unlink(path)
             except OSError:
                 pass
 
-    def transcribe_file(self, path: str) -> Transcription:
+    def transcribe_file(self, path: str, initial_prompt: str | None = None) -> Transcription:
         """Transcribe an audio file on disk."""
         model = _load_model(self.model_name)
-        return _transcribe_with_language_rule(model, path)
+        return _transcribe_with_language_rule(model, path, initial_prompt)
 
 
 def describe(model_name: str = DEFAULT_MODEL) -> dict:
