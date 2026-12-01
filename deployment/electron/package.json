@@ -31,6 +31,7 @@
           "studios/**/*",
           "cloud/**/*",
           "performance/**/*",
+          "background_jobs/**/*",
           "!**/__pycache__/**",
           "!**/*.pyc"
         ]
