@@ -179,9 +179,11 @@ def test_describe_database_never_leaks_password():
 def test_migrations_idempotent_and_versioned(tmp_path):
     path = tmp_path / "mig.db"
     engine = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
-    assert apply_migrations(engine) == SCHEMA_VERSION == 4
-    assert apply_migrations(engine) == 4  # second run changes nothing
-    assert get_schema_version(engine) == 4
+    # Phase 13: schema v5 — the task_notifications table (failed-task
+    # user notification, re-audit item 74) is the 19th table / v5.
+    assert apply_migrations(engine) == SCHEMA_VERSION == 5
+    assert apply_migrations(engine) == 5  # second run changes nothing
+    assert get_schema_version(engine) == 5
     tables = inspect(engine).get_table_names()
     for required in ("schema_migrations", "sync_changes", "sync_queue", "account_deletion_requests",
                        "background_jobs", "background_job_events"):
@@ -203,7 +205,7 @@ def test_migrations_upgrade_legacy_sessions_table(tmp_path):
                 "expires_at TIMESTAMP NOT NULL, created_at TIMESTAMP NOT NULL)"
             )
         )
-    assert apply_migrations(engine) == 4
+    assert apply_migrations(engine) == 5  # Phase 13: schema v5
     columns = {c["name"] for c in inspect(engine).get_columns("sessions")}
     assert {"device_id", "device_name", "last_seen_at"} <= columns
     engine.dispose()
@@ -218,7 +220,7 @@ def test_init_db_runs_migrations(tmp_path):
         init_db(settings)
         from database.session import get_engine
 
-        assert get_schema_version(get_engine(settings)) == 4
+        assert get_schema_version(get_engine(settings)) == 5  # Phase 13: schema v5
     finally:
         reset_engine()
 
@@ -342,7 +344,7 @@ def test_api_v1_status(client):
     assert body["api_version"] == "1"
     assert body["app_version"] == "0.9.0"
     assert body["database"]["backend"] == "sqlite"
-    assert body["schema_version"] == 4
+    assert body["schema_version"] == 5  # Phase 13: schema v5 (task_notifications)
     assert body["cloud"]["true_24_7"] is False
     assert body["cloud"]["free_only"] is True
     assert body["locked"] is False
@@ -676,7 +678,7 @@ def test_backup_restore_roundtrip(client, db_session, tmp_path):
     backup_path = str(tmp_path / "backup.json")
     envelope = build_cloud_backup_file(db_session, settings, backup_path, owner.id)
     assert envelope["encrypted"] is True
-    assert envelope["source"]["schema_version"] == 4
+    assert envelope["source"]["schema_version"] == 5  # Phase 13: schema v5
     assert envelope["source"]["git_head"]  # provenance recorded
     assert os.path.exists(backup_path)
     verified = verify_cloud_backup_file(backup_path)
