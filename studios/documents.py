@@ -332,3 +332,32 @@ def render_pdf(html_text: str) -> bytes:
 def document_html_path(settings, user_id: int, doc_id: str) -> Path:
     doc = get_document(settings, user_id, doc_id)
     return studio_dir(settings, user_id, "documents") / f"{doc['id']}.html"
+
+
+# -- Office export (Phase 13, re-audit items 62/77) --------------------
+# Additive only: the existing JSON/HTML/PDF behaviour above is untouched.
+# Format registry: "pdf" is render_pdf() above; the Office formats are
+# handled by studios/office.py (lazy import, so documents.py gains no
+# hard dependency on python-docx / openpyxl / python-pptx).
+
+OFFICE_EXPORT_FORMATS = ("docx", "xlsx", "pptx")
+
+
+def supported_document_formats() -> list[str]:
+    """Every export format a document can be rendered to."""
+    return ["pdf", *OFFICE_EXPORT_FORMATS]
+
+
+def export_document_office(settings, user_id: int, doc_id: str, fmt: str) -> Path:
+    """Write a document as .docx / .xlsx / .pptx next to its .json/.html.
+
+    Returns the written file path. Raises StudioError for an unknown
+    format or document id.
+    """
+    from .office import _require_format, document_to_office
+
+    fmt = _require_format(fmt)
+    doc = get_document(settings, user_id, doc_id)
+    directory = studio_dir(settings, user_id, "documents")
+    path = directory / f"{doc['id']}.{fmt}"
+    return document_to_office(doc, fmt, path)

@@ -51,12 +51,25 @@ def capabilities() -> dict:
     """Which processing tools exist in this environment (honest)."""
     ffprobe = shutil.which("ffprobe")
     ffmpeg = shutil.which("ffmpeg")
+    try:
+        import PIL  # noqa: F401
+
+        pillow = True
+    except ImportError:
+        pillow = False
     return {
         "ffprobe": {"available": ffprobe is not None, "path": ffprobe},
         "ffmpeg": {"available": ffmpeg is not None, "path": ffmpeg},
+        "pillow": {"available": pillow},
         "probe": ffprobe is not None,
         "thumbnail": ffmpeg is not None,
         "resize": ffmpeg is not None,
+        "crop": pillow,
+        "rotate": pillow,
+        "flip": pillow,
+        "grayscale": pillow,
+        "convert": pillow,
+        "pillow_resize": pillow,
         "note": (
             "Processing uses the system ffmpeg/ffprobe binaries. "
             "If a tool is missing the capability reports unavailable "
@@ -250,3 +263,183 @@ def delete_media(settings, user_id: int, media_id: str) -> None:
         directory,
         [item for item in load_index(directory) if item.get("id") != media_id],
     )
+
+
+# ----------------------------------------------------------------------
+# Pillow-based image operations (Phase 13, re-audit item 26).
+# ffmpeg/ffprobe above are untouched; these ops need only Pillow.
+# ----------------------------------------------------------------------
+
+PILLOW_FORMATS = {"PNG", "JPEG", "WEBP", "GIF", "BMP"}
+_FORMAT_EXTENSIONS = {
+    "PNG": ".png",
+    "JPEG": ".jpg",
+    "WEBP": ".webp",
+    "GIF": ".gif",
+    "BMP": ".bmp",
+}
+
+
+def _require_pillow():
+    try:
+        from PIL import Image  # noqa: F401
+
+        return Image
+    except ImportError as exc:
+        raise StudioUnavailable(
+            "Pillow image operations need Pillow, which is not installed "
+            "in this environment."
+        ) from exc
+
+
+def _validate_crop_box(box, size: tuple[int, int]) -> tuple[int, int, int, int]:
+    if box is None:
+        raise StudioError("crop needs a (left, upper, right, lower) box.")
+    try:
+        left, upper, right, lower = (int(v) for v in box)
+    except (TypeError, ValueError):
+        raise StudioError("crop box must be four integers (left, upper, right, lower).")
+    width, height = size
+    if not (0 <= left < right <= width and 0 <= upper < lower <= height):
+        raise StudioError(
+            f"crop box {(left, upper, right, lower)} is outside the "
+            f"image size {width}x{height}."
+        )
+    return (left, upper, right, lower)
+
+
+def edit_image(
+    src: Path,
+    dst: Path,
+    *,
+    crop: tuple[int, int, int, int] | None = None,
+    rotate: float | None = None,
+    flip: str | None = None,
+    grayscale: bool = False,
+    format: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    quality: int = 85,
+    strip_exif: bool = False,
+) -> dict:
+    """Apply Pillow operations to an image file, in a fixed order.
+
+    Order: crop → rotate (expand) → flip → grayscale → resize →
+    format convert. ``format`` is one of PNG/JPEG/WEBP/GIF/BMP
+    (default: keep the source format). ``quality`` (1–95) applies to
+    lossy formats (JPEG/WEBP). ``strip_exif`` drops all EXIF metadata
+    from the output. Returns ``{"path", "format", "mode", "size",
+    "size_bytes", "operations"}``. Raises StudioError on bad input,
+    StudioUnavailable when Pillow is missing.
+    """
+    Image = _require_pillow()
+    src = Path(src)
+    dst = Path(dst)
+    if not src.exists():
+        raise StudioError(f"Source image does not exist: {src}.")
+    if not (1 <= quality <= 95):
+        raise StudioError("quality must be between 1 and 95.")
+    if width is not None and not (1 <= width <= 3840):
+        raise StudioError("width must be between 1 and 3840.")
+    if height is not None and not (1 <= height <= 3840):
+        raise StudioError("height must be between 1 and 3840.")
+    if flip is not None and flip not in ("horizontal", "vertical"):
+        raise StudioError("flip must be 'horizontal' or 'vertical'.")
+    out_format = (format or "").strip().upper() or None
+    if out_format is not None and out_format not in PILLOW_FORMATS:
+        raise StudioError(
+            f"Unsupported format {format!r}. Supported: "
+            + ", ".join(sorted(PILLOW_FORMATS))
+            + "."
+        )
+    if width is not None and height is None:
+        raise StudioError("resize needs both width and height.")
+    if height is not None and width is None:
+        raise StudioError("resize needs both width and height.")
+
+    operations: list[str] = []
+    try:
+        img = Image.open(src)
+        img.load()
+    except Exception as exc:
+        raise StudioError(f"Not a readable image file: {src.name} ({exc}).") from exc
+    if crop is not None:
+        img = img.crop(_validate_crop_box(crop, img.size))
+        operations.append(f"crop={img.size}")
+    if rotate is not None:
+        img = img.rotate(float(rotate), expand=True)
+        operations.append(f"rotate={rotate}")
+    if flip == "horizontal":
+        img = img.transpose(Image.FLIP_LEFT_RIGHT)
+        operations.append("flip=horizontal")
+    elif flip == "vertical":
+        img = img.transpose(Image.FLIP_TOP_BOTTOM)
+        operations.append("flip=vertical")
+    if grayscale:
+        img = img.convert("L")
+        operations.append("grayscale")
+    if width is not None and height is not None:
+        img = img.resize((width, height))
+        operations.append(f"resize={width}x{height}")
+    final_format = out_format or (img.format or "PNG")
+    if final_format == "JPEG" and img.mode in ("RGBA", "LA", "P"):
+        img = img.convert("RGB")
+        operations.append("mode=RGB(for JPEG)")
+    save_kwargs: dict = {}
+    if final_format in ("JPEG", "WEBP"):
+        save_kwargs["quality"] = quality
+        operations.append(f"quality={quality}")
+    if strip_exif:
+        # Re-saving without passing exif drops the EXIF block; paste
+        # the pixels into a fresh image so no EXIF tag survives.
+        fresh = Image.new(img.mode, img.size)
+        fresh.paste(img)
+        img = fresh
+        operations.append("strip_exif")
+    if out_format is not None:
+        operations.append(f"convert={out_format}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        img.save(dst, format=final_format, **save_kwargs)
+    except Exception as exc:
+        raise StudioUnavailable(f"Pillow save failed: {exc}") from exc
+    return {
+        "path": str(dst),
+        "format": final_format,
+        "mode": img.mode,
+        "size": list(img.size),
+        "size_bytes": dst.stat().st_size,
+        "operations": operations,
+    }
+
+
+def pillow_edit(settings, user_id: int, media_id: str, **kwargs) -> dict:
+    """Pillow-edit a stored media image; result is a new file.
+
+    Keyword args are those of :func:`edit_image`. The output filename
+    records the operations (e.g. ``edited_crop_rotate_...png``) and the
+    returned dict adds ``filename`` + ``media_id`` to the edit result.
+    Only image media can be edited.
+    """
+    _require_pillow()
+    meta = get_media(settings, user_id, media_id)
+    if meta["kind"] != "image":
+        raise StudioError("Pillow editing is only supported for image files.")
+    src = media_file_path(settings, user_id, media_id)
+    out_format = (kwargs.get("format") or "").strip().upper() or None
+    ext = _FORMAT_EXTENSIONS.get(out_format) or src.suffix.lower()
+    ops = []
+    for key in ("crop", "rotate", "flip", "grayscale", "convert", "resize", "strip_exif"):
+        if key == "convert" and out_format:
+            ops.append("convert")
+        elif key == "resize" and kwargs.get("width"):
+            ops.append("resize")
+        elif kwargs.get(key):
+            ops.append(key)
+    suffix = "_".join(ops) or "edit"
+    out_name = f"edited_{suffix}_{meta['filename'].rsplit('.', 1)[0]}{ext}"
+    out_path = src.parent / out_name
+    result = edit_image(src, out_path, **kwargs)
+    result["filename"] = out_name
+    result["media_id"] = media_id
+    return result
