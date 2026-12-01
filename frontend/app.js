@@ -18,6 +18,9 @@
     online: (typeof navigator !== "undefined" && typeof navigator.onLine === "boolean") ? navigator.onLine : true,
     apiReachable: true,
     queuedCount: 0,
+    // Phase 13 (v3 §18/§25): id of the drawer currently open ("" when
+    // none) — drives the per-drawer offline marking below.
+    currentDrawer: "",
   };
 
   /* Phase 11 voice conversation (plan §10): browser mic via
@@ -556,6 +559,10 @@
       pill.title = "Online — the server is reachable." +
         (state.queuedCount > 0 ? " " + state.queuedCount + " queued item(s) waiting to sync." : "");
     }
+    // Phase 13 (§18, item 41): the pill flip also re-marks the nav —
+    // apiReachable changes on the health poll, not only on
+    // online/offline events.
+    applyOfflineMarksToNav();
   }
   function loadQueueCount() {
     if (!state.token) return Promise.resolve();
@@ -1150,6 +1157,106 @@
     }).catch(function () { /* badge stays hidden */ });
   }
 
+  /* ---------- Phase 13: per-drawer offline marking (v3 §18) ------ */
+  /* Re-audit List 2 item 41: the offline pill + OFFLINE_UNAVAILABLE
+     list proved the offline matrix, but no drawer was marked on its
+     own. Every drawer now carries a marker: a data attribute on the
+     drawer element (data-drawer + data-offline-available) and a badge
+     line at the top of the drawer body, from this table.
+     "yes" = works with only the local backend (no internet needed);
+     "partial" = the local part works, some rows need the internet;
+     "no" = needs the internet outright. The table reuses the §18
+     offline list (local memory, local task queue, Piper, Whisper,
+     alarm, Master Lock, local files, local settings) and the live
+     offline matrix (/api/v1/voice/offline) — never a fake always-on. */
+  var DRAWER_OFFLINE = {
+    "profile": { offline: "yes", note: "Your account lives on this device — no internet needed." },
+    "notifications": { offline: "yes", note: "Security audit events are stored locally." },
+    "cloud": { offline: "no", note: "Cloud providers, sleep limits and wake checks need the internet." },
+    "sync": { offline: "partial", note: "Change history and the offline queue are local; cloud sync itself needs the internet." },
+    "sessions": { offline: "yes", note: "Sessions and devices are stored locally." },
+    "account": { offline: "yes", note: "Account data and deletion live on this device." },
+    "privacy": { offline: "yes", note: "Export and retention are local — no internet needed." },
+    "camera": { offline: "yes", note: "The preview is local. Saving needs the permission gate below, which is checked against the local backend." },
+    "platforms": { offline: "partial", note: "Install guidance and sizes are local text; downloading any installer needs the internet." },
+    "voice-settings": { offline: "partial", note: "Local Piper and Whisper keep working; cloud voices (Gemini/Edge) need the internet." },
+    "alarms": { offline: "yes", note: "Alarms are stored locally and fire with no network." },
+    "assistants": { offline: "partial", note: "Switching personas is local; chatting with Gemini needs the internet (local voice still speaks)." },
+    "agents": { offline: "partial", note: "Agent status and lifecycle are local; live web work needs the internet." },
+    "controller": { offline: "partial", note: "Distribution and progress are local; subtasks that browse the web need the internet." },
+    "settings": { offline: "yes", note: "Local settings — no internet needed." },
+    "security": { offline: "yes", note: "Master Lock, audit trail and backup are local." },
+    "integrations": { offline: "no", note: "WhatsApp, Facebook, Instagram, TikTok, YouTube, Gmail, Drive and Calendar all need the internet." },
+    "workspace": { offline: "no", note: "A live browser workspace browses real websites — needs the internet." },
+    "studios": { offline: "partial", note: "Document, Media and Game files are local; Islamic Studio verses come from the live Quran API." },
+    "study": { offline: "partial", note: "Seeded library text and revision plans are local; fetching new book text needs the internet." },
+    "side-browser": { offline: "no", note: "Your own browser panel opens real websites — needs the internet." },
+    "task-manager": { offline: "yes", note: "The local task queue keeps working offline; jobs that need the internet wait until you are back online." },
+    "memory-manager": { offline: "yes", note: "Saved memories live on this device — no internet needed." },
+    "automation-center": { offline: "yes", note: "Recurring jobs are stored and run locally; jobs marked “needs internet” wait until you are back online." },
+  };
+  /* Topbar button id -> drawer id, for the same marking on the nav. */
+  var NAV_DRAWER_BUTTONS = {
+    profileBtn: "profile", cloudBtn: "cloud", syncBtn: "sync",
+    sessionsBtn: "sessions", accountBtn: "account",
+    notificationsBtn: "notifications", securityBtn: "security",
+    privacyBtn: "privacy", integrationsBtn: "integrations",
+    personasBtn: "assistants", agentsBtn: "agents",
+    controllerBtn: "controller", voiceSettingsBtn: "voice-settings",
+    alarmsBtn: "alarms", studiosBtn: "studios", studyBtn: "study",
+    sideBrowserBtn: "side-browser", cameraBtn: "camera",
+    platformsBtn: "platforms", settingsBtn: "settings",
+    taskManagerBtn: "task-manager", memoryManagerBtn: "memory-manager",
+    automationCenterBtn: "automation-center",
+  };
+  function markDrawerOffline(drawerId) {
+    /* Marks the open drawer available/unavailable offline: a data
+       attribute on the drawer element + a visible badge line at the
+       top of the drawer body. An unlisted drawer is marked "no" with
+       an honest note — never silently claimed offline-safe. */
+    var drawerEl = $("drawer");
+    var entry = DRAWER_OFFLINE[drawerId] || {
+      offline: "no",
+      note: "Offline availability is not recorded for this panel — assume it needs the internet.",
+    };
+    drawerEl.dataset.drawer = drawerId || "";
+    drawerEl.dataset.offlineAvailable = entry.offline;
+    var body = $("drawerBody");
+    var old = $("drawerOfflineBadge");
+    if (old) old.remove();
+    var badge = document.createElement("p");
+    badge.id = "drawerOfflineBadge";
+    badge.className = "drawer-offline-badge drawer-offline-" + entry.offline;
+    badge.setAttribute("role", "status");
+    badge.textContent = entry.offline === "yes" ? "✓ Works offline — " + entry.note
+      : entry.offline === "partial" ? "◐ Partly offline — " + entry.note
+      : "✕ Needs internet — " + entry.note;
+    if (body.firstChild) body.insertBefore(badge, body.firstChild);
+    else body.appendChild(badge);
+  }
+  function refreshCurrentDrawerOfflineMark() {
+    if (state.currentDrawer && !$("drawer").hidden) markDrawerOffline(state.currentDrawer);
+  }
+  function applyOfflineMarksToNav() {
+    /* Same marking on the topbar nav: every nav button carries
+       data-offline-available, and while offline an online-only panel's
+       button is dimmed (still clickable — the drawer explains why). */
+    var offline = !state.online || !state.apiReachable;
+    Object.keys(NAV_DRAWER_BUTTONS).forEach(function (btnId) {
+      var btn = $(btnId);
+      if (!btn) return;
+      var entry = DRAWER_OFFLINE[NAV_DRAWER_BUTTONS[btnId]] || { offline: "no" };
+      btn.dataset.offlineAvailable = entry.offline;
+      btn.classList.toggle("nav-offline-unavailable", offline && entry.offline === "no");
+    });
+  }
+  function openNamedDrawer(drawerId, title, build) {
+    /* Every drawer opens through here so it always gets its offline
+       marker (data attribute + badge) from DRAWER_OFFLINE. */
+    state.currentDrawer = drawerId || "";
+    openDrawer(title, build);
+  }
+
   /* ---------- drawer ---------- */
   function openDrawer(title, build) {
     /* The camera must never run without its visible LIVE indicator,
@@ -1160,6 +1267,7 @@
     body.innerHTML = "";
     build(body);
     $("drawer").hidden = false;
+    markDrawerOffline(state.currentDrawer);
   }
   function closeDrawer() {
     /* Same rule as openDrawer: closing the panel stops the camera. */
@@ -1180,7 +1288,7 @@
   }
 
   function openProfile() {
-    openDrawer("Profile", function (body) {
+    openNamedDrawer("profile", "Profile", function (body) {
       api("/api/auth/me").then(function (me) {
         if (!me) return;
         kvRow(body, "Username", me.username);
@@ -1200,7 +1308,7 @@
     });
   }
   function openNotifications() {
-    openDrawer("Notifications", function (body) {
+    openNamedDrawer("notifications", "Notifications", function (body) {
       api("/api/system/activity?limit=20").then(function (act) {
         if (!act) return;
         if (!act.length) {
@@ -1242,7 +1350,7 @@
   }
 
   function openCloudStatus() {
-    openDrawer("Cloud status — free tier", function (body) {
+    openNamedDrawer("cloud", "Cloud status — free tier", function (body) {
       var statusLine = document.createElement("p");
       statusLine.className = "muted";
       statusLine.textContent = "Loading cloud status…";
@@ -1317,7 +1425,7 @@
   }
 
   function openSync() {
-    openDrawer("Sync — history, conflicts, queue", function (body) {
+    openNamedDrawer("sync", "Sync — history, conflicts, queue", function (body) {
       var statusLine = phase3Status(body, "Loading sync history…");
       function reload() {
         api("/api/v1/sync/changes?limit=50").then(function (changes) {
@@ -1440,7 +1548,7 @@
   }
 
   function openSessionsDevices() {
-    openDrawer("Sessions & devices", function (body) {
+    openNamedDrawer("sessions", "Sessions & devices", function (body) {
       var statusLine = phase3Status(body, "Loading sessions and devices…");
       phase3Note(body, "One account, many devices (T-2). Revoking a session stops it immediately. Revoking a whole device stops ALL its sessions. Revoking the session you are using now signs you out.");
       function reload() {
@@ -1534,7 +1642,7 @@
   }
 
   function openAccount() {
-    openDrawer("Account", function (body) {
+    openNamedDrawer("account", "Account", function (body) {
       var statusLine = phase3Status(body, "Loading account status…");
       phase3Note(body, "Deleting your account removes your memories, conversations, preferences, projects, tasks, sessions and permissions. " +
         "Kept afterwards: only the anonymised record that a deletion happened and the security audit trail (no personal data). " +
@@ -1650,7 +1758,7 @@
      final approval + re-authentication again). Nothing is deleted
      by opening this panel — step 2 is the only destructive step. */
   function openPrivacy() {
-    openDrawer("Privacy — your data", function (body) {
+    openNamedDrawer("privacy", "Privacy — your data", function (body) {
       var msg = document.createElement("p");
       msg.id = "privacyMsg";
       msg.className = "muted";
@@ -1765,13 +1873,53 @@
      opens only when the user taps Start (the browser asks permission
      each time); it stops when the user taps Stop, when the drawer
      closes or changes, or when the tab is hidden — it must never run
-     without its visible LIVE indicator. There is NO capture path in
-     this phase: no canvas, no MediaRecorder, no photo/video save or
-     upload. Saving or uploading would need the user's explicit
-     permission first, and that step is not built yet. */
+     without its visible LIVE indicator. There is STILL no capture
+     path in this phase: no canvas, no MediaRecorder, no photo/video
+     save or upload. What Phase 13 added is the permission GATE for
+     saving/uploading (security/camera_gate.py, deny-by-default): a
+     future capture path must consult requireCameraSavePermission
+     first, and the drawer below is where the owner grants/revokes
+     that permission explicitly. */
   var cameraStream = null;
   var cameraVideoEl = null;
   var cameraLiveEl = null;
+
+  /* ---------- camera save/upload permission gate (Phase 13, §15) --- */
+  /* The gate every save/upload path must consult first. The backend
+     (security/camera_gate.py) is deny-by-default: no recorded grant
+     means denied. These three functions are the frontend side of
+     that gate — check, explicitly grant, explicitly revoke. */
+  function checkCameraSavePermission(kind) {
+    return api("/api/v1/camera/permission/check?kind=" + encodeURIComponent(kind));
+  }
+  function requestCameraSavePermission(kind) {
+    /* Explicit owner grant — called only from the Grant button in the
+       Camera drawer, never silently. */
+    return api("/api/v1/camera/permission/grant", { method: "POST", body: { kind: kind } });
+  }
+  function revokeCameraSavePermission(kind) {
+    return api("/api/v1/camera/permission/revoke", { method: "POST", body: { kind: kind } });
+  }
+  function requireCameraSavePermission(kind) {
+    /* Gate consulted before ANY save/upload of camera media: resolves
+       true only when a grant is recorded. Fail-closed — any error
+       means denied. */
+    return checkCameraSavePermission(kind).then(function (res) {
+      return !!(res && res.allowed);
+    }).catch(function () { return false; });
+  }
+  function cameraSaveAttempt(kind) {
+    /* Single choke point for any future capture: consult the gate,
+       then report honestly — capture itself is not built yet, so
+       nothing is saved either way. */
+    var label = kind === "photo" ? "photo" : "video";
+    return requireCameraSavePermission(kind).then(function (allowed) {
+      if (!allowed) {
+        return "Saving a " + label + " needs your explicit permission first — tap “Allow saving " + label + "s” below.";
+      }
+      return "Permission to save " + label + "s is granted, but capture itself is not built yet — nothing was saved.";
+    });
+  }
 
   function stopCamera() {
     if (cameraStream) {
@@ -1787,8 +1935,8 @@
   }
 
   function openCamera() {
-    openDrawer("Camera", function (body) {
-      phase3Note(body, "Your camera opens only when you tap Start, and only for this session. Your picture NEVER shows on screen: the video element is mounted but invisible (1×1, fully transparent) — only the “📷 کیمرہ لائیو” label and the Stop button are visible. No photo or video is saved or uploaded in this version — there is no capture path at all. Saving or uploading would need your explicit permission first, and that step is not built yet.");
+    openNamedDrawer("camera", "Camera", function (body) {
+      phase3Note(body, "Your camera opens only when you tap Start, and only for this session. Your picture NEVER shows on screen: the video element is mounted but invisible (1×1, fully transparent) — only the “📷 کیمرہ لائیو” label and the Stop button are visible. No photo or video is saved or uploaded in this version — there is no capture path at all. Saving or uploading now has a permission gate (see below): a photo or video may only be saved when you have explicitly allowed it, and any future capture must pass that gate first.");
       /* Hidden preview — the video element exists so the stream has
          somewhere to go, and is never rendered (see stopCamera). */
       var video = document.createElement("video");
@@ -1858,6 +2006,349 @@
       });
       row.appendChild(stopBtn);
       body.appendChild(row);
+      /* Phase 13 (§15, item 35): the save/upload permission gate.
+         Deny-by-default — nothing is granted until the owner taps
+         Allow. The Save buttons below are the single choke point for
+         any future capture: they consult requireCameraSavePermission
+         first and then report honestly that capture is not built yet. */
+      var gateH = document.createElement("h3");
+      gateH.textContent = "Saving photos & videos — permission gate";
+      body.appendChild(gateH);
+      var gateStatus = document.createElement("p");
+      gateStatus.id = "cameraGateStatus";
+      gateStatus.className = "muted";
+      gateStatus.setAttribute("role", "status");
+      gateStatus.textContent = "Checking saved-photo/video permission…";
+      body.appendChild(gateStatus);
+      var gateRow = document.createElement("div");
+      gateRow.className = "row";
+      function gateButton(id, label, onClick) {
+        var b = document.createElement("button");
+        b.id = id;
+        b.className = "btn btn-small";
+        b.type = "button";
+        b.textContent = label;
+        b.addEventListener("click", onClick);
+        gateRow.appendChild(b);
+        return b;
+      }
+      function refreshGate() {
+        api("/api/v1/camera/permission").then(function (grants) {
+          if (!grants) return;
+          gateStatus.textContent = "Photo saving: " + (grants.photo ? "ALLOWED (you granted it)" : "not allowed") +
+            " · Video saving: " + (grants.video ? "ALLOWED (you granted it)" : "not allowed") +
+            ". No photo or video is captured in this version — the gate only records your permission for a future capture path.";
+          grantPhotoBtn.disabled = !!grants.photo;
+          grantVideoBtn.disabled = !!grants.video;
+          revokePhotoBtn.disabled = !grants.photo;
+          revokeVideoBtn.disabled = !grants.video;
+        }).catch(function (err) {
+          gateStatus.textContent = "Could not check the permission gate: " + err.message + " — saving stays denied.";
+        });
+      }
+      var grantPhotoBtn = gateButton("cameraGrantPhotoBtn", "Allow saving photos", function () {
+        requestCameraSavePermission("photo").then(refreshGate).catch(function (err) { gateStatus.textContent = "Grant failed: " + err.message; });
+      });
+      var grantVideoBtn = gateButton("cameraGrantVideoBtn", "Allow saving videos", function () {
+        requestCameraSavePermission("video").then(refreshGate).catch(function (err) { gateStatus.textContent = "Grant failed: " + err.message; });
+      });
+      var revokePhotoBtn = gateButton("cameraRevokePhotoBtn", "Revoke photo saving", function () {
+        revokeCameraSavePermission("photo").then(refreshGate).catch(function (err) { gateStatus.textContent = "Revoke failed: " + err.message; });
+      });
+      var revokeVideoBtn = gateButton("cameraRevokeVideoBtn", "Revoke video saving", function () {
+        revokeCameraSavePermission("video").then(refreshGate).catch(function (err) { gateStatus.textContent = "Revoke failed: " + err.message; });
+      });
+      body.appendChild(gateRow);
+      var saveRow = document.createElement("div");
+      saveRow.className = "row";
+      function saveButton(id, label, kind) {
+        var b = document.createElement("button");
+        b.id = id;
+        b.className = "btn btn-small";
+        b.type = "button";
+        b.textContent = label;
+        b.addEventListener("click", function () {
+          gateStatus.textContent = "Checking the permission gate…";
+          cameraSaveAttempt(kind).then(function (msg) { gateStatus.textContent = msg; });
+        });
+        saveRow.appendChild(b);
+        return b;
+      }
+      saveButton("cameraSavePhotoBtn", "Save a photo", "photo");
+      saveButton("cameraSaveVideoBtn", "Save a video", "video");
+      body.appendChild(saveRow);
+      refreshGate();
+    });
+  }
+
+  /* ---------- Phase 13: named homes (v3 §25, item 58) ------------- */
+  /* Task Manager, Memory Manager and Automation Center had no named
+     home in §25's dashboard list — recurring tasks and the offline
+     queue only lived in background_jobs/. Each drawer below is backed
+     by an EXISTING API (background-jobs for Task Manager / Automation
+     Center, memory for Memory Manager); no endpoint was invented. */
+  function openTaskManager() {
+    openNamedDrawer("task-manager", "Task Manager", function (body) {
+      phase3Note(body, "Every background job and queued task in one place — the local task queue that keeps working offline. Jobs that need the internet wait until you are back online; nothing is silently dropped.");
+      var msg = document.createElement("p");
+      msg.className = "muted";
+      msg.setAttribute("role", "status");
+      msg.textContent = "Loading jobs…";
+      body.appendChild(msg);
+      var listWrap = document.createElement("div");
+      body.appendChild(listWrap);
+      function loadJobs() {
+        api("/api/v1/background-jobs?limit=50").then(function (res) {
+          if (!res) return;
+          var jobs = res.jobs || [];
+          var queued = jobs.filter(function (j) { return j.status === "queued"; }).length;
+          msg.textContent = res.total + " job(s) — " + queued + " queued, " +
+            jobs.filter(function (j) { return j.status === "done"; }).length + " done, " +
+            jobs.filter(function (j) { return j.status === "failed"; }).length + " failed.";
+          listWrap.innerHTML = "";
+          if (!jobs.length) {
+            var empty = document.createElement("p");
+            empty.className = "muted";
+            empty.textContent = "No jobs yet.";
+            listWrap.appendChild(empty);
+            return;
+          }
+          var ul = document.createElement("ul");
+          jobs.forEach(function (job) {
+            var li = document.createElement("li");
+            li.textContent = job.kind + " — " + job.status +
+              (job.interval_seconds ? " · repeats every " + job.interval_seconds + "s" : " · one-off") +
+              (job.next_run_at ? " · next " + job.next_run_at.slice(0, 19).replace("T", " ") : "") +
+              (job.requires_online ? " · needs internet" : "") +
+              (job.last_error ? " · last error: " + job.last_error : "");
+            var runBtn = document.createElement("button");
+            runBtn.className = "btn btn-small";
+            runBtn.type = "button";
+            runBtn.textContent = "Run now";
+            runBtn.addEventListener("click", function () {
+              msg.textContent = "Running job " + job.id + "…";
+              api("/api/v1/background-jobs/" + job.id + "/run", { method: "POST", body: {} })
+                .then(function () { loadJobs(); })
+                .catch(function (err) { drawerError(body, err); loadJobs(); });
+            });
+            li.appendChild(document.createTextNode(" "));
+            li.appendChild(runBtn);
+            ul.appendChild(li);
+          });
+          listWrap.appendChild(ul);
+        }).catch(function (err) { drawerError(body, err); });
+      }
+      var runDueBtn = document.createElement("button");
+      runDueBtn.className = "btn btn-small btn-primary";
+      runDueBtn.type = "button";
+      runDueBtn.textContent = "Run due jobs";
+      runDueBtn.addEventListener("click", function () {
+        msg.textContent = "Running due jobs…";
+        api("/api/v1/background-jobs/run-due", { method: "POST", body: {} })
+          .then(function () { loadJobs(); })
+          .catch(function (err) { drawerError(body, err); loadJobs(); });
+      });
+      body.appendChild(runDueBtn);
+      loadJobs();
+    });
+  }
+
+  function openMemoryManager() {
+    openNamedDrawer("memory-manager", "Memory Manager", function (body) {
+      phase3Note(body, "Saved memories live on this device — search them, delete what you no longer want, or export everything. Deleting is permanent and asks you first.");
+      var msg = document.createElement("p");
+      msg.className = "muted";
+      msg.setAttribute("role", "status");
+      msg.textContent = "Loading memories…";
+      body.appendChild(msg);
+      var searchRow = document.createElement("div");
+      searchRow.className = "row";
+      var searchInput = document.createElement("input");
+      searchInput.id = "memoryManagerSearchInput";
+      searchInput.type = "text";
+      searchInput.placeholder = "Search memories…";
+      searchInput.setAttribute("aria-label", "Search memories");
+      searchRow.appendChild(searchInput);
+      var searchBtn = document.createElement("button");
+      searchBtn.id = "memoryManagerSearchBtn";
+      searchBtn.className = "btn btn-small btn-primary";
+      searchBtn.type = "button";
+      searchBtn.textContent = "Search";
+      searchRow.appendChild(searchBtn);
+      var exportBtn = document.createElement("button");
+      exportBtn.id = "memoryManagerExportBtn";
+      exportBtn.className = "btn btn-small";
+      exportBtn.type = "button";
+      exportBtn.textContent = "Export all (JSON)";
+      exportBtn.addEventListener("click", function () {
+        apiBlob("/api/memory/export").then(function (blob) {
+          if (blob) { downloadBlob(blob, "unique-ai-memory-export.json"); msg.textContent = "Memory export downloaded."; }
+        }).catch(function (err) { msg.textContent = "Export failed: " + err.message; });
+      });
+      searchRow.appendChild(exportBtn);
+      body.appendChild(searchRow);
+      var listWrap = document.createElement("div");
+      body.appendChild(listWrap);
+      function renderMemories(rows) {
+        listWrap.innerHTML = "";
+        if (!rows.length) {
+          var empty = document.createElement("p");
+          empty.className = "muted";
+          empty.textContent = "No memories found.";
+          listWrap.appendChild(empty);
+          return;
+        }
+        var ul = document.createElement("ul");
+        rows.forEach(function (m) {
+          var li = document.createElement("li");
+          var title = m.title || m.content || "";
+          li.textContent = (m.kind ? "[" + m.kind + "] " : "") + title.slice(0, 120) +
+            (m.persona ? " (" + m.persona + ")" : "") +
+            (m.created_at ? " · " + m.created_at.slice(0, 19).replace("T", " ") : "");
+          var delBtn = document.createElement("button");
+          delBtn.className = "btn btn-small btn-danger";
+          delBtn.type = "button";
+          delBtn.textContent = "Delete";
+          delBtn.addEventListener("click", function () {
+            if (!window.confirm("Delete this memory? This cannot be undone.")) return;
+            api("/api/memory/" + m.id, { method: "DELETE" })
+              .then(function () { msg.textContent = "Memory deleted."; loadMemories(); })
+              .catch(function (err) { drawerError(body, err); });
+          });
+          li.appendChild(document.createTextNode(" "));
+          li.appendChild(delBtn);
+          ul.appendChild(li);
+        });
+        listWrap.appendChild(ul);
+      }
+      function loadMemories() {
+        api("/api/memory").then(function (rows) {
+          if (!rows) return;
+          msg.textContent = rows.length + " saved memor" + (rows.length === 1 ? "y." : "ies.");
+          renderMemories(rows);
+        }).catch(function (err) { drawerError(body, err); });
+      }
+      searchBtn.addEventListener("click", function () {
+        var q = searchInput.value.trim();
+        if (!q) { loadMemories(); return; }
+        msg.textContent = "Searching…";
+        api("/api/memory/search?q=" + encodeURIComponent(q)).then(function (res) {
+          if (!res) return;
+          msg.textContent = (res.memories || []).length + " memor" +
+            ((res.memories || []).length === 1 ? "y" : "ies") + " matched “" + q + "”.";
+          renderMemories(res.memories || []);
+        }).catch(function (err) { drawerError(body, err); });
+      });
+      loadMemories();
+    });
+  }
+
+  function openAutomationCenter() {
+    openNamedDrawer("automation-center", "Automation Center", function (body) {
+      phase3Note(body, "Recurring jobs and scheduled runs — the automation home. Recurring jobs reschedule on the same row after each run; jobs marked “needs internet” wait until you are back online.");
+      var msg = document.createElement("p");
+      msg.className = "muted";
+      msg.setAttribute("role", "status");
+      msg.textContent = "Loading recurring jobs…";
+      body.appendChild(msg);
+      var listWrap = document.createElement("div");
+      body.appendChild(listWrap);
+      function loadRecurring() {
+        api("/api/v1/background-jobs?limit=50").then(function (res) {
+          if (!res) return;
+          var recurring = (res.jobs || []).filter(function (j) { return j.interval_seconds; });
+          msg.textContent = recurring.length + " recurring job(s) — " +
+            recurring.filter(function (j) { return j.status === "queued"; }).length + " queued.";
+          listWrap.innerHTML = "";
+          if (!recurring.length) {
+            var empty = document.createElement("p");
+            empty.className = "muted";
+            empty.textContent = "No recurring jobs yet — create one below.";
+            listWrap.appendChild(empty);
+            return;
+          }
+          var ul = document.createElement("ul");
+          recurring.forEach(function (job) {
+            var li = document.createElement("li");
+            li.textContent = job.kind + " — every " + job.interval_seconds + "s · " + job.status +
+              (job.next_run_at ? " · next " + job.next_run_at.slice(0, 19).replace("T", " ") : "") +
+              (job.requires_online ? " · needs internet" : "") +
+              " · runs completed: " + job.runs_completed +
+              (job.last_error ? " · last error: " + job.last_error : "");
+            var runBtn = document.createElement("button");
+            runBtn.className = "btn btn-small";
+            runBtn.type = "button";
+            runBtn.textContent = "Run now";
+            runBtn.addEventListener("click", function () {
+              msg.textContent = "Running job " + job.id + "…";
+              api("/api/v1/background-jobs/" + job.id + "/run", { method: "POST", body: {} })
+                .then(function () { loadRecurring(); })
+                .catch(function (err) { drawerError(body, err); loadRecurring(); });
+            });
+            li.appendChild(document.createTextNode(" "));
+            li.appendChild(runBtn);
+            ul.appendChild(li);
+          });
+          listWrap.appendChild(ul);
+        }).catch(function (err) { drawerError(body, err); });
+      }
+      var formH = document.createElement("h3");
+      formH.textContent = "New recurring job";
+      body.appendChild(formH);
+      var formRow = document.createElement("div");
+      formRow.className = "row";
+      var kindInput = document.createElement("input");
+      kindInput.id = "automationKindInput";
+      kindInput.type = "text";
+      kindInput.value = "library_ocr_fill";
+      kindInput.setAttribute("aria-label", "Job kind");
+      kindInput.title = "Registered job kind — only kinds the backend knows can run (library_ocr_fill fills library book text).";
+      formRow.appendChild(kindInput);
+      var intervalInput = document.createElement("input");
+      intervalInput.id = "automationIntervalInput";
+      intervalInput.type = "number";
+      intervalInput.min = "60";
+      intervalInput.value = "86400";
+      intervalInput.setAttribute("aria-label", "Repeat every (seconds)");
+      intervalInput.title = "Repeat every — seconds (minimum 60)";
+      formRow.appendChild(intervalInput);
+      var onlineLabel = document.createElement("label");
+      var onlineBox = document.createElement("input");
+      onlineBox.id = "automationOnlineBox";
+      onlineBox.type = "checkbox";
+      onlineLabel.appendChild(onlineBox);
+      onlineLabel.appendChild(document.createTextNode(" Needs internet"));
+      formRow.appendChild(onlineLabel);
+      var createBtn = document.createElement("button");
+      createBtn.id = "automationCreateBtn";
+      createBtn.className = "btn btn-small btn-primary";
+      createBtn.type = "button";
+      createBtn.textContent = "Create recurring job";
+      createBtn.addEventListener("click", function () {
+        var kind = kindInput.value.trim();
+        var interval = parseInt(intervalInput.value, 10);
+        if (!kind || !(interval > 0)) { msg.textContent = "Give a job kind and a repeat interval in seconds."; return; }
+        msg.textContent = "Creating recurring job…";
+        api("/api/v1/background-jobs", {
+          method: "POST",
+          body: { kind: kind, payload: {}, interval_seconds: interval, requires_online: onlineBox.checked },
+        }).then(function () { msg.textContent = "Recurring job created."; loadRecurring(); })
+          .catch(function (err) { drawerError(body, err); });
+      });
+      formRow.appendChild(createBtn);
+      body.appendChild(formRow);
+      var runDueBtn = document.createElement("button");
+      runDueBtn.className = "btn btn-small";
+      runDueBtn.type = "button";
+      runDueBtn.textContent = "Run due jobs now";
+      runDueBtn.addEventListener("click", function () {
+        msg.textContent = "Running due jobs…";
+        api("/api/v1/background-jobs/run-due", { method: "POST", body: {} })
+          .then(function () { loadRecurring(); })
+          .catch(function (err) { drawerError(body, err); loadRecurring(); });
+      });
+      body.appendChild(runDueBtn);
+      loadRecurring();
     });
   }
 
@@ -1869,7 +2360,7 @@
      browser actually fired beforeinstallprompt — otherwise the
      drawer points at the browser menu; no fake install button. */
   function openPlatforms() {
-    openDrawer("Platforms — where UNIQUE AI runs", function (body) {
+    openNamedDrawer("platforms", "Platforms — where UNIQUE AI runs", function (body) {
       phase3Note(body, "Chromebook PWA first — no Electron is required on the Chromebook. Windows 7 is fully excluded. A platform marked UNTESTED was never launched on real hardware here and must not be taken as verified.");
       var msg = document.createElement("p");
       msg.className = "muted";
@@ -1979,7 +2470,7 @@
   }
 
   function openVoiceSettings() {
-    openDrawer("Voice settings", function (body) {
+    openNamedDrawer("voice-settings", "Voice settings", function (body) {
       var statusLine = document.createElement("p");
       statusLine.className = "muted";
       statusLine.textContent = "Loading voice status…";
@@ -2131,7 +2622,7 @@
      honest limit is stated in the drawer, not hidden: an alarm fires
      only while the laptop is on and the app is open. */
   function openAlarms() {
-    openDrawer("Alarms", function (body) {
+    openNamedDrawer("alarms", "Alarms", function (body) {
       phase3Note(body, "Set by voice (“Alarm laga do, subah saat bajay, kaam ke liye”) or here. The chosen assistant wakes you with voice + notification. Honest limit: an alarm fires only while the laptop is on and the app is open.");
       var form = document.createElement("div");
       var timeInput = document.createElement("input");
@@ -2217,7 +2708,7 @@
      user's last preference (first run: UNICA). Switching calls the
      versioned endpoint and keeps the open conversation going. */
   function openPersonas() {
-    openDrawer("Assistants — UNIQUE + UNICA", function (body) {
+    openNamedDrawer("assistants", "Assistants — UNIQUE + UNICA", function (body) {
       phase3Note(body, "Both assistants are equally capable and share the same memory and conversation history. The current default is your last preference — switch it here, or summon the other by name in chat (“UNIQUE, …” / “یونیکا، …”).");
       api("/api/v1/personas").then(function (list) {
         if (!list) return;
@@ -2261,7 +2752,7 @@
   }
 
   function openAgents() {
-    openDrawer("Agents — seven specialists", function (body) {
+    openNamedDrawer("agents", "Agents — seven specialists", function (body) {
       phase3Note(body, "ORION, NOVA, PIXEL, ATLAS, NEXUS, QUANTUM and CHRONOS — each with its own identity, workspace, history and permissions. A name is a default specialty, not a restriction: every agent can do every kind of work. Paused or stopped agents take no new work; a stopped agent only runs again after you start it.");
       api("/api/v1/agents").then(function (list) {
         if (!list) return;
@@ -2292,7 +2783,7 @@
   }
 
   function openController() {
-    openDrawer("Controller — task distribution", function (body) {
+    openNamedDrawer("controller", "Controller — task distribution", function (body) {
       phase3Note(body, "The Central Agent Controller understands a request, splits it into steps, picks the right agent per step by workload, retries a failed step once with a different agent, verifies the result and returns one unified answer to UNIQUE/UNICA.");
       var form = document.createElement("div");
       var input = document.createElement("input");
@@ -2363,7 +2854,7 @@
   }
 
   function openSettings() {
-    openDrawer("Settings", function (body) {
+    openNamedDrawer("settings", "Settings", function (body) {
       api("/api/brain/providers").then(function (providers) {
         if (!providers) return;
         var h = document.createElement("h3");
@@ -2447,7 +2938,7 @@
      — in a headless browser without an authenticator that is honestly
      "not supported on this device", never a fake enrolment. */
   function openSecurity() {
-    openDrawer("Security — Master Lock", function (body) {
+    openNamedDrawer("security", "Security — Master Lock", function (body) {
       var statusLine = document.createElement("p");
       statusLine.className = "muted";
       statusLine.textContent = "Loading security status…";
@@ -2826,7 +3317,7 @@
      still exist server-side, untouched — the drawer no longer calls
      them. */
   function openIntegrations() {
-    openDrawer("Integrations", function (body) {
+    openNamedDrawer("integrations", "Integrations", function (body) {
       var note = document.createElement("p");
       note.className = "muted";
       note.textContent = "Loading integrations…";
@@ -3026,7 +3517,7 @@
      still exist server-side, untouched — the drawer no longer calls
      them. */
   function openWorkspace(agent) {
-    openDrawer(agent + " — live workspace", function (body) {
+    openNamedDrawer("workspace", agent + " — live workspace", function (body) {
       var status = document.createElement("p");
       status.className = "muted";
       status.textContent = "Loading workspace…";
@@ -3330,7 +3821,7 @@
   var STUDIO_TABS = ["document", "media", "islamic", "game"];
   var STUDIO_TITLES = { document: "Document Studio", media: "Media Studio", islamic: "Islamic Studio", game: "Game Studio" };
   function openStudios(tab) {
-    openDrawer("Studios — Document, Media, Islamic, Game", function (body) {
+    openNamedDrawer("studios", "Studios — Document, Media, Islamic, Game", function (body) {
       var bar = el("div", null, "row");
       STUDIO_TABS.forEach(function (t) {
         var b = document.createElement("button");
@@ -3505,7 +3996,7 @@
 
   /* ----- Study Studio ----- */
   function openStudy() {
-    openDrawer("Study Studio", function (body) {
+    openNamedDrawer("study", "Study Studio", function (body) {
       noteP(body, "Pick a class and subject. No-lie rule: an answer comes only from verified source text (the PCTB library or text you paste) — otherwise the panel says so honestly, and general guidance is always labelled as not from the textbook.");
       var ctx = { level_id: null, class_num: null, subject_id: null };
       var classWrap = el("div");
@@ -3630,7 +4121,7 @@
   /* ----- Side Browser ----- */
   var SIDE_BLOCKED = ["youtube.com", "facebook.com", "instagram.com", "tiktok.com"];
   function openSideBrowser() {
-    openDrawer("Side Browser — your own browser", function (body) {
+    openNamedDrawer("side-browser", "Side Browser — your own browser", function (body) {
       noteP(body, "Your own browser panel — a dedicated workspace, isolated from all seven agents. YouTube, Facebook, Instagram and TikTok refuse embedding: they open in a new tab instead, never as a fake page.");
       var statusLine = el("p", "Loading…", "muted");
       body.appendChild(statusLine);
@@ -3805,6 +4296,27 @@
     else voiceStart();
   });
   $("voiceStopBtn").addEventListener("click", voiceInterrupt);
+  /* Phase 13 (v3 §25, item 58): the three named homes — their nav
+     buttons are created here so the static topbar markup is untouched.
+     Each opens its drawer; each also carries the per-drawer offline
+     marker (see applyOfflineMarksToNav). */
+  function addTopbarNavButton(id, label, title) {
+    var btn = document.createElement("button");
+    btn.id = id;
+    btn.className = "topbar-btn";
+    btn.type = "button";
+    btn.textContent = label;
+    btn.title = title;
+    var anchor = $("settingsBtn");
+    anchor.parentNode.insertBefore(btn, anchor);
+    return btn;
+  }
+  addTopbarNavButton("taskManagerBtn", "Task Manager", "Task Manager — background jobs and the offline task queue");
+  addTopbarNavButton("memoryManagerBtn", "Memory Manager", "Memory Manager — saved memories, search, delete, export");
+  addTopbarNavButton("automationCenterBtn", "Automation Center", "Automation Center — recurring jobs and scheduled runs");
+  $("taskManagerBtn").addEventListener("click", openTaskManager);
+  $("memoryManagerBtn").addEventListener("click", openMemoryManager);
+  $("automationCenterBtn").addEventListener("click", openAutomationCenter);
   $("profileBtn").addEventListener("click", openProfile);
   $("cloudBtn").addEventListener("click", openCloudStatus);
   $("syncBtn").addEventListener("click", openSync);
@@ -3869,9 +4381,10 @@
 
   /* ---------- boot ---------- */
   registerServiceWorker();
-  window.addEventListener("online", function () { state.online = true; state.apiReachable = true; updateOfflinePill(); pollHealth(); loadQueueCount(); });
-  window.addEventListener("offline", function () { state.online = false; updateOfflinePill(); });
+  window.addEventListener("online", function () { state.online = true; state.apiReachable = true; updateOfflinePill(); applyOfflineMarksToNav(); refreshCurrentDrawerOfflineMark(); pollHealth(); loadQueueCount(); });
+  window.addEventListener("offline", function () { state.online = false; updateOfflinePill(); applyOfflineMarksToNav(); refreshCurrentDrawerOfflineMark(); });
   updateOfflinePill();
+  applyOfflineMarksToNav();
   if (state.token) {
     showApp();
     addChatMessage("system", "Welcome back. Ask anything, or click an agent below to open its live workspace.");

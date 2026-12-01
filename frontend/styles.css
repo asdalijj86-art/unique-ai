@@ -350,3 +350,14 @@ input { font: inherit; }
    Content and features are unchanged — nothing is cut. */
 body.light-mode * { animation: none !important; transition: none !important; }
 body.light-mode .avatar-svg { filter: none; }
+
+/* ---------- Phase 13 (per-drawer offline marking, v3 §18, item 41) ---------- */
+/* Badge line at the top of every drawer (see markDrawerOffline in
+   app.js): works offline / partly offline / needs internet. */
+.drawer-offline-badge { font-size: 13px; font-weight: 700; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; margin: 0 0 10px; }
+.drawer-offline-yes { background: rgba(74, 222, 128, 0.12); color: var(--green); }
+.drawer-offline-partial { background: rgba(251, 191, 36, 0.12); color: #f59e0b; }
+.drawer-offline-no { background: rgba(248, 113, 113, 0.12); color: var(--red); }
+/* While offline, a nav button for an online-only panel is dimmed
+   (still clickable — its drawer explains why). */
+.topbar-btn.nav-offline-unavailable { opacity: 0.45; }
