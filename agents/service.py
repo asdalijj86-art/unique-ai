@@ -63,6 +63,10 @@ from agents.roster import (
     normalize_capability,
 )
 from agents.control import AgentNotRunnable, require_agent_runnable
+from core_brain.verification import (
+    format_verification_block,
+    verify_research_answer,
+)
 from database.models import AgentTask
 from memory.service import MemoryService
 from security.audit import write_audit_log
@@ -176,6 +180,7 @@ class AgentService:
         brain=None,
         settings=None,
         workspace_manager=None,
+        verify_research: bool = True,
     ) -> None:
         self.db = db
         self.user_id = user_id
@@ -187,6 +192,14 @@ class AgentService:
         # import here would be a cycle).
         self._brain = brain
         self._settings = settings
+        # Phase 13 (Master Plan 2 v3, re-audit items 21+22, §10):
+        # research verification is DEFAULT-ON — every live web result
+        # appended to a task row is checked against the "at least
+        # three independent credible sources" rule and the verification
+        # block (verified / unverified / contested + confidence) is
+        # appended to the row's result. ``verify_research=False``
+        # disables it (kept for callers that verify elsewhere).
+        self.verify_research = verify_research
         # ``workspace_manager`` is an injected WorkspaceManager (Phase 8,
         # plan §5). When set, web tasks (``web_search`` / ``research``)
         # run through the agent's OWN real browser workspace and the
@@ -397,6 +410,23 @@ class AgentService:
             self._append_live_web_results(row, capability)
         return row
 
+    def _with_verification(
+        self, base: str, sources: list[dict], question: str
+    ) -> str:
+        """Append the research-verification block to a result text.
+
+        Room for the block is reserved first, so the block itself is
+        never truncated away by the ``_MAX_RESULT`` cap. With
+        verification disabled, or with no sources, the text is
+        returned (capped) unchanged.
+        """
+        if not self.verify_research or not sources:
+            return base[:_MAX_RESULT]
+        verified = verify_research_answer(base, sources, question=question)
+        block = format_verification_block(verified.verification)
+        head = base[: max(0, _MAX_RESULT - len(block) - 2)]
+        return head.rstrip() + "\n\n" + block
+
     def _append_live_web_results(self, row: AgentTask, capability: str) -> None:
         """Append real workspace search results to a finished web task row."""
         assert self._workspace_manager is not None
@@ -416,11 +446,14 @@ class AgentService:
                 f"{i}. {entry['title']} — {entry['url']}"
                 for i, entry in enumerate(results, start=1)
             )
-            row.result = (
+            base = (
                 row.result
                 + f"\n\nLive web results (via {row.agent_name} workspace, "
                 + f"engine: {outcome.get('engine', '')}):\n{lines}"
-            )[:_MAX_RESULT]
+            )
+            # Phase 13 (§10): verify the live sources and mark the
+            # answer verified / unverified / contested (default-on).
+            row.result = self._with_verification(base, results, query)
         else:
             row.result = (
                 row.result
@@ -499,10 +532,13 @@ class AgentService:
                 f"{i}. {entry['title']} — {entry['url']}"
                 for i, entry in enumerate(results, start=1)
             )
-            row.result = (
+            base = (
                 f"Live web search for {query!r} "
                 f"(engine: {outcome.get('engine', '')}):\n{lines}"
-            )[:_MAX_RESULT]
+            )
+            # Phase 13 (§10): verify the live sources and mark the
+            # answer verified / unverified / contested (default-on).
+            row.result = self._with_verification(base, results, query)
             row.status = "done"
             self.db.commit()
             write_audit_log(

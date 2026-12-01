@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 
 from config.settings import Settings, get_settings
 from core_brain import intent as intent_module
+from core_brain import verification as verification_module
 from core_brain.code_exec import CodeExecError
 from core_brain.documents import DocumentError
 from core_brain.planning import Plan, PlanStep, plan_for
@@ -56,6 +57,11 @@ class BrainResult:
     # conversation turns were passed in as short-term context.
     recalled_memories: list[dict] = field(default_factory=list)
     recent_turns: int = 0
+    # Phase 13 (Master Plan 2 v3, §10): the research verification for
+    # this turn, when the caller supplied sources (``research_sources``
+    # on :meth:`CoreBrain.chat`). None when no sources were supplied —
+    # the brain cannot verify an answer it was given no sources for.
+    verification: "verification_module.VerificationResult | None" = None
 
 
 class CoreBrain:
@@ -102,6 +108,8 @@ class CoreBrain:
         recalled_memories: list[dict] | None = None,
         recent_context: list[dict] | None = None,
         agent: str | None = None,
+        research_sources: list | None = None,
+        verify_research: bool = True,
     ) -> BrainResult:
         """Run one turn: understand → plan → tools → provider answer.
 
@@ -171,6 +179,19 @@ class CoreBrain:
             ChatMessage(role="user", content=message),
         ]
         answer, provider_name = self._complete_with_fallback(messages)
+        # Phase 13 (Master Plan 2 v3, §10): when the caller supplied
+        # research sources, verify them against the "at least three
+        # independent credible sources" rule and append the
+        # verification marking to the answer (default-on; pass
+        # ``verify_research=False`` to disable). With no sources
+        # supplied nothing changes — the turn behaves exactly as before.
+        verification = None
+        if research_sources is not None and verify_research:
+            verified = verification_module.verify_research_answer(
+                answer, research_sources, question=message
+            )
+            answer = verified.text
+            verification = verified.verification
         return BrainResult(
             answer=answer,
             intent=detected_intent,
@@ -180,6 +201,7 @@ class CoreBrain:
             tools_used=tools_used,
             recalled_memories=list(recalled_memories or []),
             recent_turns=len(recent_turns) // 2 + len(recent_turns) % 2,
+            verification=verification,
         )
 
     def _run_tool_steps(

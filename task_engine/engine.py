@@ -73,6 +73,10 @@ from core_brain.planning import plan_for
 from database.models import AgentTask, DistributedTask
 from personalities import is_valid_persona
 from security.audit import write_audit_log
+from task_engine.notifications import (
+    notify_subtask_failure,
+    notify_task_failure,
+)
 from security.lock import AppLockedError, require_unlocked
 from security.permissions import (
     deny_audit,
@@ -440,6 +444,11 @@ class TaskEngine:
                         f"{failed_dep.status}."
                     ),
                 )
+                # Phase 13 (re-audit item 74 / P1-9d): the user is told
+                # — a skipped subtask is a finally-failed subtask.
+                notify_subtask_failure(
+                    self.db, self.user_id, row, reason=row.result
+                )
                 continue
             self._run_with_retry(row, persona=persona, is_owner=is_owner)
 
@@ -463,6 +472,16 @@ class TaskEngine:
                 f"subtasks done)."
             ),
         )
+        if parent.status in ("failed", "partially_failed"):
+            # Phase 13 (re-audit item 74 / P1-9d): one task-level
+            # notification summarising the failure, alongside the
+            # per-subtask notifications created above.
+            notify_task_failure(
+                self.db,
+                self.user_id,
+                parent,
+                failed_subtasks=[r for r in subtasks if r.status == "failed"],
+            )
         return parent
 
     # -- one subtask: run, retry once on another agent ----------------------
@@ -536,6 +555,10 @@ class TaskEngine:
                 f"{helper}."
             ),
         )
+        # Phase 13 (re-audit item 74 / P1-9d): only the FINAL failure
+        # notifies the user — a first-attempt failure that was retried
+        # never does (the retry may still succeed).
+        notify_subtask_failure(self.db, self.user_id, row, reason=row.result)
 
     def _permission_failure(self, row: AgentTask) -> str | None:
         """Phase 13 (plan §12): the permission check for one subtask

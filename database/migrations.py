@@ -23,6 +23,10 @@ Versions:
   for recurring tasks and the offline task queue. Same pattern as
   v3: pre-Phase-12 databases gain the tables here; fresh databases
   already have them (``create_all``, v1) and this step is a no-op.
+- v5 — Phase 13 (re-audit item 74 / P1-9d): failed-task user
+  notifications (``task_notifications``). Same pattern as v3/v4: a
+  pre-Phase-13 database gains the table here; fresh databases
+  already have it (``create_all``, v1) and this step is a no-op.
 """
 
 from __future__ import annotations
@@ -40,9 +44,9 @@ from sqlalchemy import (
     text,
 )
 
-from database.models import ApiKey, BackgroundJob, BackgroundJobEvent, Base
+from database.models import ApiKey, BackgroundJob, BackgroundJobEvent, Base, TaskNotification
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _MIGRATION_TABLE = "schema_migrations"
 
@@ -221,6 +225,14 @@ def apply_migrations(engine) -> int:
             _ensure_background_jobs_tables(conn, engine.dialect.name)
             _record_version(conn, 4)
             current = 4
+        if current < 5:
+            # v5 — Phase 13 failed-task user notifications. Same
+            # pattern as v3/v4: a pre-Phase-13 database gains the
+            # table here; fresh databases already have it
+            # (create_all, v1) and this step is a no-op for them.
+            _ensure_task_notifications_table(conn, engine.dialect.name)
+            _record_version(conn, 5)
+            current = 5
     return current
 
 
@@ -283,3 +295,46 @@ def _ensure_background_jobs_tables(conn, dialect_name: str) -> None:
         return
     BackgroundJob.__table__.create(bind=conn, checkfirst=True)
     BackgroundJobEvent.__table__.create(bind=conn, checkfirst=True)
+
+
+def _ensure_task_notifications_table(conn, dialect_name: str) -> None:
+    """Create the Phase 13 ``task_notifications`` table on a
+    pre-Phase-13 database.
+
+    No-op when the table already exists. The DDL matches
+    ``database.models.TaskNotification`` exactly, so a migrated
+    database and a fresh database end up with the same table.
+
+    PostgreSQL: explicit ``CREATE TABLE IF NOT EXISTS`` (+ the
+    composite index). SQLite / other dialects: inspector check,
+    then create the model's table.
+    """
+    inspector = inspect(conn)
+    if "task_notifications" in set(inspector.get_table_names()):
+        return
+    if dialect_name == "postgresql":
+        conn.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS task_notifications ("
+                "id SERIAL PRIMARY KEY, "
+                "user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, "
+                "distributed_task_id INTEGER NULL REFERENCES distributed_tasks(id) ON DELETE SET NULL, "
+                "subtask_id INTEGER NULL REFERENCES agent_tasks(id) ON DELETE SET NULL, "
+                "kind VARCHAR(32) NOT NULL DEFAULT 'subtask_failed', "
+                "agent_name VARCHAR(16) NULL, "
+                "title TEXT NOT NULL DEFAULT '', "
+                "reason TEXT NOT NULL DEFAULT '', "
+                "status VARCHAR(16) NOT NULL DEFAULT 'unread', "
+                "created_at TIMESTAMP WITH TIME ZONE NOT NULL, "
+                "updated_at TIMESTAMP WITH TIME ZONE NOT NULL"
+                ")"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_task_notifications_user_status "
+                "ON task_notifications (user_id, status)"
+            )
+        )
+        return
+    TaskNotification.__table__.create(bind=conn, checkfirst=True)
