@@ -167,6 +167,13 @@ class User(Base, TimestampMixin):
     background_jobs: Mapped[list["BackgroundJob"]] = relationship(
         "BackgroundJob", back_populates="user", cascade="all, delete-orphan"
     )
+    # Phase 13 (Master Plan 2 v3, re-audit item 74 / P1-9d): user
+    # notifications for failed tasks — the user-facing record that a
+    # subtask or a whole distributed task failed, with the reason.
+    # Deleted with the user.
+    task_notifications: Mapped[list["TaskNotification"]] = relationship(
+        "TaskNotification", back_populates="user", cascade="all, delete-orphan"
+    )
 
 
 class Session(Base):
@@ -672,3 +679,53 @@ class BackgroundJobEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     job: Mapped["BackgroundJob"] = relationship("BackgroundJob", back_populates="events")
+
+
+# ---------------------------------------------------------------------------
+# Master Plan 2 v3, Phase 13 — failed-task user notifications
+# (re-audit List 2 item 74, traceability matrix P1-9d).
+#
+# Until Phase 13 a failed subtask left only an ``audit_logs`` row
+# (``task_engine.subtask_fail``) — the user was never told. A
+# notification is now created on every finally-failed subtask and on
+# every distributed task that finishes ``failed`` /
+# ``partially_failed`` (see ``task_engine/notifications.py`` and the
+# notify calls in ``task_engine/engine.py``). The record is the
+# user-facing surface: task id, subtask, reason, timestamp — and it
+# stays readable until the user marks it read.
+# ---------------------------------------------------------------------------
+
+
+class TaskNotification(Base, TimestampMixin):
+    """One user-facing notice that a task (or subtask) failed.
+
+    ``kind``: ``"subtask_failed"`` (one finally-failed subtask) or
+    ``"task_failed"`` (the whole distributed task finished failed /
+    partially_failed). ``distributed_task_id`` / ``subtask_id`` link
+    back to the ``distributed_tasks`` / ``agent_tasks`` rows (NULL
+    when the linked row is gone — the notification itself is kept).
+    ``status``: ``"unread"`` | ``"read"``.
+    """
+
+    __tablename__ = "task_notifications"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    distributed_task_id: Mapped[int | None] = mapped_column(
+        ForeignKey("distributed_tasks.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    subtask_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_tasks.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False, default="subtask_failed")
+    agent_name: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # unread | read
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="unread", index=True)
+
+    user: Mapped["User"] = relationship("User", back_populates="task_notifications")
+
+    __table_args__ = (
+        Index("ix_task_notifications_user_status", "user_id", "status"),
+    )
