@@ -23,3 +23,7 @@ deployment/electron/dist/
 deployment/electron/*.AppImage
 deployment/electron/*.dmg
 deployment/electron/*.exe
+
+# Phase 13 verify artifacts (T-19/T-30/T-35/T-16 JSON logs) — written
+# under the repo root only when UNIQUE_AI_P13_ARTIFACT_DIR is unset.
+.tmp-phase13-verify/

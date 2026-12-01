@@ -992,6 +992,116 @@ def test_map_frontend_wiring_markers(client):
 
 
 # ----------------------------------------------------------------------
+# T-19 — verdict correction (Phase 13, 2026-12-01; re-audit List 2
+# item 23 / §7.3). The Phase 12 acceptance recorded T-19 as
+# "PASS (live)"; the re-audit found that NOT SUPPORTED as written:
+# OSM raster tiles were never seen live and the in-app city search
+# was never run live — only city labels were proven. This test pins
+# the honest verdict: labels-proven + tiles-unverified -> PARTIAL.
+# ----------------------------------------------------------------------
+
+def derive_t19_verdict(labels_proven, tiles_rendered_observed, live_search_run):
+    """T-19 verdict rule: a full live PASS needs ALL THREE — city
+    labels proven live, OSM raster tiles observed RENDERED in the live
+    map, AND the in-app city search run live. Anything less is
+    PARTIAL, never a live PASS. (A raw tile URL returning HTTP 200
+    from the shell is reachability, not a rendered tile — it does not
+    satisfy ``tiles_rendered_observed``.)"""
+    if labels_proven and tiles_rendered_observed and live_search_run:
+        return "PASS (live)"
+    return "PARTIAL"
+
+
+def test_t19_verdict_rule_needs_all_three_for_a_live_pass():
+    assert derive_t19_verdict(True, True, True) == "PASS (live)"
+    assert derive_t19_verdict(True, False, False) == "PARTIAL"
+    assert derive_t19_verdict(True, True, False) == "PARTIAL"
+    assert derive_t19_verdict(True, False, True) == "PARTIAL"
+    assert derive_t19_verdict(False, False, False) == "PARTIAL"
+
+
+def test_t19_verdict_is_partial_labels_proven_tiles_unverified(client):
+    import json
+    import os
+    import urllib.request
+
+    owner = _owner_headers(client)
+
+    # 1. Labels proven live: 13 named cities from the API + DOM
+    # markers (names, never dots alone) wired in the frontend.
+    cities = client.get("/api/v1/map/cities", headers=owner).json()["cities"]
+    assert len(cities) == 13
+    assert all(c.get("name") for c in cities)
+    js = client.get("/app.js").text
+    assert "renderCityMarkers" in js and "city-label" in js
+    labels_proven = True
+
+    # 2. Tiles: attempt a raw tile fetch and record the outcome.
+    # Reachability is NOT a rendered tile — no test here observes a
+    # tile rendered inside the live map, so tiles_rendered_observed
+    # stays False whatever the fetch returns.
+    tile_probe: dict = {"url": "https://tile.openstreetmap.org/0/0/0.png"}
+    try:
+        request = urllib.request.Request(
+            tile_probe["url"], headers={"User-Agent": "UniqueAI-T19-probe/1.0"}
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            tile_bytes = response.read()
+        tile_probe.update(
+            {"reachable": True, "http_status": response.status,
+             "bytes": len(tile_bytes),
+             "content_type": response.headers.get("Content-Type")}
+        )
+    except Exception as exc:  # network blocked, DNS, timeout — record it
+        tile_probe.update({"reachable": False, "error": f"{type(exc).__name__}: {exc}"})
+    print(f"T-19 tile probe: {tile_probe}")
+    tiles_rendered_observed = False
+
+    # 3. In-app live search: not run in this test (the geocode proxy
+    # test above is a separate live-or-skip proxy check, not the
+    # in-app search flow).
+    live_search_run = False
+
+    verdict = derive_t19_verdict(labels_proven, tiles_rendered_observed, live_search_run)
+    assert verdict == "PARTIAL", verdict
+
+    artifact_dir = os.environ.get(
+        "UNIQUE_AI_P13_ARTIFACT_DIR",
+        os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            ".tmp-phase13-verify",
+        ),
+    )
+    try:
+        os.makedirs(artifact_dir, exist_ok=True)
+        artifact = os.path.join(artifact_dir, "t19-result-2026-12-01.json")
+        with open(artifact, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "test": "T-19",
+                    "date": "2026-12-01",
+                    "labels_proven": labels_proven,
+                    "labels_count": len(cities),
+                    "tiles_rendered_observed": tiles_rendered_observed,
+                    "tile_probe": tile_probe,
+                    "live_search_run": live_search_run,
+                    "verdict": verdict,
+                    "note": (
+                        "Tile reachability (HTTP 200) is not a rendered "
+                        "tile in the live map; in-app search was not run "
+                        "live. Verdict stays PARTIAL until both are proven."
+                    ),
+                },
+                handle,
+                ensure_ascii=False,
+                indent=2,
+            )
+        print(f"T-19 artifact: {artifact}")
+    except OSError as exc:
+        print(f"T-19 WARNING: could not write artifact ({exc})")
+
+
+# ----------------------------------------------------------------------
 # T-35 — Side Browser
 # ----------------------------------------------------------------------
 

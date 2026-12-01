@@ -1183,15 +1183,82 @@ VOICE_COMMAND_CASES = [
 
 
 def test_t30_scripted_voice_commands_route_correctly():
+    """T-30 (Phase 13 fix, 2026-12-01): the plan's bar is >=90% of the
+    scripted set — 6/6 of 6 cases, NOT 5/6. The old assertion
+    (``correct >= 5``, 83.3%) was BELOW the plan's bar and the actual
+    routed count was never recorded (re-audit 2026-12-01, List 2
+    item 61). This test asserts the full 6/6 AND records the actual
+    per-command routed count in a JSON artifact (path from
+    ``UNIQUE_AI_P13_ARTIFACT_DIR``, default ``.tmp-phase13-verify``
+    under the repo root) so a future pass can never hide a 5/6."""
+    import json
+    import os
+
     from voice.commands import parse_voice_command
 
+    results = []
     correct = 0
     for text, action, target in VOICE_COMMAND_CASES:
         command = parse_voice_command(text)
         assert command is not None, text
-        if command.action == action and (not target or command.target == target):
+        routed_ok = command.action == action and (
+            not target or command.target == target
+        )
+        if routed_ok:
             correct += 1
-    assert correct >= 5, f"only {correct}/{len(VOICE_COMMAND_CASES)} scripted commands routed correctly"
+        results.append(
+            {
+                "text": text,
+                "expected_action": action,
+                "expected_target": target,
+                "routed_action": command.action,
+                "routed_target": command.target,
+                "correct": routed_ok,
+            }
+        )
+    # Print the per-command table so the pytest log itself shows the
+    # actual count — the artifact is the durable record, the log is
+    # the readable one.
+    for row in results:
+        print(
+            f"T-30 {'OK  ' if row['correct'] else 'MISS'} "
+            f"{row['text']!r} -> ({row['routed_action']}, "
+            f"{row['routed_target']!r}) expected ({row['expected_action']}, "
+            f"{row['expected_target']!r})"
+        )
+    print(f"T-30 routed {correct}/{len(VOICE_COMMAND_CASES)}")
+    artifact_dir = os.environ.get(
+        "UNIQUE_AI_P13_ARTIFACT_DIR",
+        os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            ".tmp-phase13-verify",
+        ),
+    )
+    try:
+        os.makedirs(artifact_dir, exist_ok=True)
+        artifact = os.path.join(artifact_dir, "t30-result-2026-12-01.json")
+        with open(artifact, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "test": "T-30",
+                    "date": "2026-12-01",
+                    "bar": ">=90% (6/6 of 6 scripted commands)",
+                    "routed_correct": correct,
+                    "total": len(VOICE_COMMAND_CASES),
+                    "verdict": "PASS" if correct == len(VOICE_COMMAND_CASES) else "SHORTFALL",
+                    "results": results,
+                },
+                handle,
+                ensure_ascii=False,
+                indent=2,
+            )
+        print(f"T-30 artifact: {artifact}")
+    except OSError as exc:  # evidence write must never mask the verdict
+        print(f"T-30 WARNING: could not write artifact ({exc})")
+    assert correct == len(VOICE_COMMAND_CASES), (
+        f"T-30 SHORTFALL: only {correct}/{len(VOICE_COMMAND_CASES)} "
+        "scripted commands routed correctly; the plan's bar is 6/6 (>=90%)"
+    )
 
 
 def test_t30_unknown_utterance_is_not_a_command():
