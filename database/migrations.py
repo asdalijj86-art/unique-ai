@@ -18,6 +18,11 @@ Versions:
   (owner, provider)). A pre-Phase-9 database at v2 gains the table
   here; fresh databases get it from ``create_all`` in the v1 branch
   and this step is a no-op for them.
+- v4 — Phase 12 (T-29): the persistent background-jobs queue
+  (``background_jobs`` + ``background_job_events``) — the v3 home
+  for recurring tasks and the offline task queue. Same pattern as
+  v3: pre-Phase-12 databases gain the tables here; fresh databases
+  already have them (``create_all``, v1) and this step is a no-op.
 """
 
 from __future__ import annotations
@@ -35,9 +40,9 @@ from sqlalchemy import (
     text,
 )
 
-from database.models import ApiKey, Base
+from database.models import ApiKey, BackgroundJob, BackgroundJobEvent, Base
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _MIGRATION_TABLE = "schema_migrations"
 
@@ -208,4 +213,73 @@ def apply_migrations(engine) -> int:
             _ensure_api_keys_table(conn, engine.dialect.name)
             _record_version(conn, 3)
             current = 3
+        if current < 4:
+            # v4 — Phase 12 persistent background-jobs queue. Same
+            # pattern as v3: a pre-Phase-12 database gains the two
+            # tables here; fresh databases already have them
+            # (create_all, v1) and this step is a no-op for them.
+            _ensure_background_jobs_tables(conn, engine.dialect.name)
+            _record_version(conn, 4)
+            current = 4
     return current
+
+
+def _ensure_background_jobs_tables(conn, dialect_name: str) -> None:
+    """Create the Phase 12 ``background_jobs`` +
+    ``background_job_events`` tables on a pre-Phase-12 database.
+
+    No-op when both tables already exist. The DDL matches
+    ``database.models.BackgroundJob`` /
+    ``BackgroundJobEvent`` exactly, so a migrated database and a
+    fresh database end up with the same tables.
+
+    PostgreSQL: explicit ``CREATE TABLE IF NOT EXISTS`` (+ the
+    composite index). SQLite / other dialects: inspector check,
+    then create the model's tables.
+    """
+    inspector = inspect(conn)
+    existing = set(inspector.get_table_names())
+    if {"background_jobs", "background_job_events"} <= existing:
+        return
+    if dialect_name == "postgresql":
+        conn.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS background_jobs ("
+                "id SERIAL PRIMARY KEY, "
+                "user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, "
+                "kind VARCHAR(64) NOT NULL, "
+                "payload TEXT NOT NULL DEFAULT '{}', "
+                "status VARCHAR(16) NOT NULL DEFAULT 'queued', "
+                "interval_seconds INTEGER NULL, "
+                "next_run_at TIMESTAMP WITH TIME ZONE NULL, "
+                "requires_online BOOLEAN NOT NULL DEFAULT FALSE, "
+                "attempts INTEGER NOT NULL DEFAULT 0, "
+                "runs_completed INTEGER NOT NULL DEFAULT 0, "
+                "last_error TEXT NOT NULL DEFAULT '', "
+                "last_result TEXT NOT NULL DEFAULT '{}', "
+                "last_run_at TIMESTAMP WITH TIME ZONE NULL, "
+                "created_at TIMESTAMP WITH TIME ZONE NOT NULL, "
+                "updated_at TIMESTAMP WITH TIME ZONE NOT NULL"
+                ")"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS background_job_events ("
+                "id SERIAL PRIMARY KEY, "
+                "job_id INTEGER NOT NULL REFERENCES background_jobs(id) ON DELETE CASCADE, "
+                "decision VARCHAR(16) NOT NULL, "
+                "reason TEXT NOT NULL DEFAULT '', "
+                "created_at TIMESTAMP WITH TIME ZONE NOT NULL"
+                ")"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_background_jobs_user_status_next "
+                "ON background_jobs (user_id, status, next_run_at)"
+            )
+        )
+        return
+    BackgroundJob.__table__.create(bind=conn, checkfirst=True)
+    BackgroundJobEvent.__table__.create(bind=conn, checkfirst=True)

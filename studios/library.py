@@ -21,11 +21,16 @@ SOURCE STORE — seeded ONLY from real fetched PCTB PDFs. Fetch attempts
   both are scanned images; ``pdftotext`` extracts no usable text layer
   (Biology: 0 lines; Chemistry: scattered single letters only) and no
   OCR (tesseract) exists in this VM.
-So the shipped store is EMPTY and the API honestly reports "no source
-text available for this book yet". The store file is the place a real
-extraction lands when one becomes possible — dropping a
-``{"book_id": ..., "pages": [{"page": n, "text": "..."}]}`` entry there
-is all it takes; the code reads it as-is.
+So the shipped store was EMPTY until the 2026-11-30 library fix, which
+seeded 23 books (11 from a real PDF text layer, 12 by RapidOCR) with
+4,614 pages — see ``scripts/seed_library_text.py`` and
+``master-plan-2-library-fix-report.md``. The store file is the place a
+real extraction lands when one becomes possible; the Phase 12
+background job (``background_jobs.handlers.fill_library_text``) merges
+a new book here through :func:`merge_seeded_book`, with the same
+validation rules as the seed script. Only verbatim text from a real
+fetched PDF may be seeded — never invented, paraphrased, or
+hand-written text.
 """
 
 from __future__ import annotations
@@ -229,3 +234,83 @@ def ask_from_sources(question: str, book_id: str | None = None) -> dict:
     else:
         result["book_id"] = books[0].get("id")
     return result
+
+
+# -- merging a newly filled book (Phase 12 background job) ---------------
+
+def validate_seed(seed: dict) -> list[str]:
+    """Validate one book seed — the same rules as
+    ``scripts/seed_library_text.py`` (NO-LIE: only verbatim text from
+    a real fetched PDF; page numbers are 1-based ints, unique; every
+    page carries >= 20 characters of real text). Returns the list of
+    errors (empty = valid)."""
+    errors: list[str] = []
+    if not isinstance(seed, dict):
+        return ["seed is not a JSON object"]
+    for key in ("id", "title", "source_url", "method", "pages"):
+        if key not in seed or seed[key] in (None, ""):
+            errors.append(f"missing/empty {key!r}")
+    pages = seed.get("pages")
+    if not isinstance(pages, list) or not pages:
+        errors.append("'pages' must be a non-empty list")
+        return errors
+    seen: set[int] = set()
+    for entry in pages:
+        if not isinstance(entry, dict):
+            errors.append(f"page entry is not an object: {entry!r}")
+            continue
+        page, text = entry.get("page"), entry.get("text")
+        if not isinstance(page, int) or page < 1:
+            errors.append(f"bad page number: {page!r}")
+        elif page in seen:
+            errors.append(f"duplicate page {page}")
+        else:
+            seen.add(page)
+        if not isinstance(text, str) or not text.strip():
+            errors.append(f"empty text on page {page!r}")
+        elif len(text.strip()) < 20:
+            errors.append(f"suspiciously short text on page {page!r}")
+    return errors
+
+
+def merge_seeded_book(seed: dict, run_note: str = "") -> dict:
+    """Upsert one validated book seed into the source-text store.
+
+    The product path for the Phase 12 ``library_ocr_fill`` background
+    job (and the only in-product writer of the store). Raises
+    ``ValueError`` listing every validation error — an invalid seed
+    never touches the store. The write is atomic (temp file +
+    replace) and the store's provenance gains one entry per merge,
+    exactly as the seed script does.
+    """
+    errors = validate_seed(seed)
+    if errors:
+        raise ValueError("invalid seed: " + "; ".join(errors))
+    store = load_sources()
+    by_id = {b.get("id"): b for b in store.get("seeded_books", [])}
+    by_id[seed["id"]] = {
+        "id": seed["id"],
+        "title": seed["title"],
+        "source_url": seed["source_url"],
+        "method": seed["method"],
+        "page_scheme": seed.get("page_scheme", "pdf-index-1-based"),
+        "pages": seed["pages"],
+    }
+    store["seeded_books"] = [by_id[k] for k in sorted(by_id)]
+    total_pages = sum(len(b.get("pages", [])) for b in store["seeded_books"])
+    store.setdefault("provenance", {}).setdefault("fill_runs_2026_11_30", []).append({
+        "merged_books": [seed["id"]],
+        "books_total": len(store["seeded_books"]),
+        "pages_total": total_pages,
+        "note": run_note or "seed merge via studios/library.py (background job)",
+    })
+    path = _store_path()
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return {
+        "id": seed["id"],
+        "pages": len(seed["pages"]),
+        "books_total": len(store["seeded_books"]),
+        "pages_total": total_pages,
+    }

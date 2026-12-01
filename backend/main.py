@@ -1934,6 +1934,133 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
         return profile
 
+    # --- Background jobs (T-29) --------------------------------------
+    # Phase 12: the persistent background-jobs queue — the v3 home
+    # for recurring tasks and the offline task queue (traceability
+    # matrix P1-9b/P1-9c). Every run goes through the Phase 11
+    # BackgroundThrottle gate (background_throttle, the startup
+    # instance above); a deferral leaves the job queued with a
+    # decision-log entry. Mutations are owner-only and refuse 423
+    # under the Master Lock (via _mutating_owner), like every other
+    # mutating endpoint. Reads are owner-only.
+    from background_jobs.handlers import HANDLERS as _BG_HANDLERS
+    from background_jobs.queue import (
+        enqueue_job as _bg_enqueue,
+    )
+    from background_jobs.queue import (
+        get_job as _bg_get,
+    )
+    from background_jobs.queue import (
+        job_to_dict as _bg_to_dict,
+    )
+    from background_jobs.queue import (
+        list_jobs as _bg_list,
+    )
+    from background_jobs.queue import (
+        run_due_jobs as _bg_run_due,
+    )
+    from background_jobs.queue import (
+        run_job as _bg_run,
+    )
+
+    def _bg_online() -> bool:
+        # Best-effort live connectivity from the profile readings:
+        # network_down means the device is offline. Any failure to
+        # read the profile defaults to online (the queue itself, not
+        # the probe, is the source of truth for what runs).
+        try:
+            return not describe_profile()["readings"]["network_down"]
+        except Exception:
+            return True
+
+    def _bg_events(db, job_id: int) -> list:
+        from database.models import BackgroundJobEvent
+
+        return (
+            db.query(BackgroundJobEvent)
+            .filter(BackgroundJobEvent.job_id == job_id)
+            .order_by(BackgroundJobEvent.id.asc())
+            .all()
+        )
+
+    @app.post("/api/v1/background-jobs")
+    def api_v1_background_jobs_create(
+        body: dict,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        kind = (body or {}).get("kind")
+        payload = (body or {}).get("payload") or {}
+        interval = (body or {}).get("interval_seconds")
+        requires_online = bool((body or {}).get("requires_online", False))
+        if not kind or not isinstance(kind, str):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="kind must be a non-empty string")
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="payload must be an object")
+        if interval is not None and (not isinstance(interval, int) or interval <= 0):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="interval_seconds must be a positive integer when set")
+        try:
+            job = _bg_enqueue(db, user.id, kind, payload,
+                              interval_seconds=interval,
+                              requires_online=requires_online)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return _bg_to_dict(job)
+
+    @app.get("/api/v1/background-jobs")
+    def api_v1_background_jobs_list(
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        rows, total = _bg_list(db, user.id, status=status, limit=limit, offset=offset)
+        return {"jobs": [_bg_to_dict(r) for r in rows], "total": total,
+                "limit": max(1, min(limit, 200)), "offset": max(0, offset)}
+
+    @app.get("/api/v1/background-jobs/{job_id}")
+    def api_v1_background_jobs_get(
+        job_id: int,
+        user: User = Depends(_current_owner),
+        db: SASession = Depends(get_db),
+    ):
+        job = _bg_get(db, job_id, user_id=user.id)
+        if job is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="job not found")
+        return _bg_to_dict(job, events=_bg_events(db, job.id))
+
+    @app.post("/api/v1/background-jobs/{job_id}/run")
+    def api_v1_background_jobs_run(
+        job_id: int,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        job = _bg_get(db, job_id, user_id=user.id)
+        if job is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="job not found")
+        outcome = _bg_run(db, job, background_throttle, _BG_HANDLERS,
+                          online=_bg_online())
+        return {"job": _bg_to_dict(job, events=_bg_events(db, job.id)),
+                "decision": outcome.decision, "reason": outcome.reason,
+                "result": outcome.result}
+
+    @app.post("/api/v1/background-jobs/run-due")
+    def api_v1_background_jobs_run_due(
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        outcomes = _bg_run_due(db, background_throttle, _BG_HANDLERS,
+                               user_id=user.id, online=_bg_online())
+        return {"ran": [
+            {"job_id": o.job_id, "decision": o.decision, "reason": o.reason,
+             "status": o.status, "result": o.result}
+            for o in outcomes
+        ]}
+
     # --- Sync (T-24/T-27) -------------------------------------------
     # Agent contexts are refused: sync is account-level state, and a
     # sync push must never let an agent overwrite the owner's data.

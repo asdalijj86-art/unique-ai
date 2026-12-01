@@ -161,6 +161,12 @@ class User(Base, TimestampMixin):
     api_keys: Mapped[list["ApiKey"]] = relationship(
         "ApiKey", back_populates="user", cascade="all, delete-orphan"
     )
+    # Phase 12 (Master Plan 2 v3, T-29): the persistent background-jobs
+    # queue — the v3 home for recurring tasks and the offline task
+    # queue (traceability matrix P1-9b/P1-9c). Deleted with the user.
+    background_jobs: Mapped[list["BackgroundJob"]] = relationship(
+        "BackgroundJob", back_populates="user", cascade="all, delete-orphan"
+    )
 
 
 class Session(Base):
@@ -581,3 +587,88 @@ class ApiKey(Base, TimestampMixin):
         UniqueConstraint("user_id", "provider", name="uq_api_keys_user_provider"),
         Index("ix_api_keys_user_provider", "user_id", "provider"),
     )
+
+
+# ---------------------------------------------------------------------------
+# Master Plan 2 v3, Phase 12 (T-29) — persistent background-jobs queue.
+# The v3 home for recurring tasks and the offline task queue
+# (traceability matrix P1-9b/P1-9c, MISSING until this phase).
+# ---------------------------------------------------------------------------
+
+
+class BackgroundJob(Base, TimestampMixin):
+    """One background job, persisted in SQLite/PostgreSQL.
+
+    Statuses: ``queued`` | ``running`` | ``deferred`` | ``done`` |
+    ``failed``. A job is NEVER silently dropped: a throttle deferral
+    leaves it ``queued`` (status ``deferred`` is only ever a
+    transient marker while the runner records the decision — the row
+    returns to ``queued`` with a decision-log event), a failure ends
+    ``failed`` with the reason in ``last_error`` and the payload
+    intact, so it can be re-run. ``next_run_at`` gates the run: a job
+    runs only once ``now >= next_run_at``. Recurring jobs carry
+    ``interval_seconds``; after a successful run the same row is
+    rescheduled (``next_run_at = now + interval``) instead of being
+    deleted, so the schedule survives a restart. ``requires_online``
+    jobs stay queued while the device is offline and run on
+    reconnect — this table IS the offline queue.
+    """
+
+    __tablename__ = "background_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    # Job kind, e.g. "library_ocr_fill". Must have a registered
+    # handler (background_jobs.handlers.HANDLERS); an unregistered
+    # kind fails the run with that reason, never silently.
+    kind: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    # JSON payload for the handler (book id, source URL, ...).
+    payload: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    # queued | running | deferred | done | failed
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued", index=True)
+    # Recurring schedule: NULL = one-shot. Seconds between runs.
+    interval_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Earliest time the job may run (NULL = immediately).
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # True = run only while the device is online; offline-created
+    # jobs of this kind wait for reconnect.
+    requires_online: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Attempts so far (successful + failed runs).
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Runs completed (a recurring job's run count).
+    runs_completed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Last failure / deferral reason ("" = none). Never a silent drop.
+    last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # JSON result of the last successful run.
+    last_result: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    user: Mapped["User"] = relationship("User", back_populates="background_jobs")
+    events: Mapped[list["BackgroundJobEvent"]] = relationship(
+        "BackgroundJobEvent", back_populates="job", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (
+        Index("ix_background_jobs_user_status_next", "user_id", "status", "next_run_at"),
+    )
+
+
+class BackgroundJobEvent(Base):
+    """One decision-log entry for a background job.
+
+    Every state change the runner makes is recorded here — enqueue,
+    throttle deferral (with the gate's reason), start, completion,
+    failure, reschedule — so a deferred job can always show WHY it
+    is still queued. The job row is never the only record.
+    """
+
+    __tablename__ = "background_job_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("background_jobs.id", ondelete="CASCADE"), nullable=False, index=True)
+    # enqueued | deferred | started | completed | failed | rescheduled
+    decision: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+    job: Mapped["BackgroundJob"] = relationship("BackgroundJob", back_populates="events")

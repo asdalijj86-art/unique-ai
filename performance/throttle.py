@@ -11,6 +11,13 @@ Kinds: ``"background-ocr"``, ``"sync"``, ``"prefetch"``,
 (``background-ocr``, ``tile-prefetch``, ``provider-prefetch``) are the
 ones a low profile stops; ``sync`` and ``general`` are never deferred
 for being non-essential — they are only capped by concurrency.
+
+Caller (Phase 12): :func:`background_jobs.queue.run_job` consults
+this gate before every background-job run, with kind
+``"background-ocr"`` for ``library_ocr_fill`` jobs and ``"general"``
+for the rest. A deferral leaves the job queued in the persistent
+``background_jobs`` table with a decision-log entry — deferral to
+completion is real, not just a policy.
 """
 
 from __future__ import annotations
@@ -72,7 +79,8 @@ class BackgroundThrottle:
                 self._record(kind, "deferred", reason)
                 return False, reason
             if kind == "background-ocr" and self._policy.get("background_ocr") == "deferred":
-                reason = "background OCR deferred on low profile — caller must queue it (no caller wired yet)"
+                reason = ("background OCR deferred on low profile — caller must queue it "
+                          "(caller: background_jobs.queue.run_job, kind library_ocr_fill)")
                 self._record(kind, "deferred", reason)
                 return False, reason
             running = sum(self._running.values())

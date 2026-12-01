@@ -825,8 +825,8 @@ def test_alarms_need_no_schema_change(tmp_path):
 
     path = tmp_path / "pre7.db"
     engine = create_engine(f"sqlite:///{path}")
-    assert apply_migrations(engine) == 3
-    assert get_schema_version(engine) == 3
+    assert apply_migrations(engine) == 4
+    assert get_schema_version(engine) == 4
     assert "alarms" not in inspect(engine).get_table_names()
     db = sessionmaker(bind=engine)()
     user = User(username="owner", password_hash="x")
@@ -840,7 +840,7 @@ def test_alarms_need_no_schema_change(tmp_path):
     assert [a["id"] for a in svc.due()] == [alarm["id"]]
     fired = svc.check_and_fire()
     assert len(fired) == 1 and fired[0]["status"] == "fired"
-    assert get_schema_version(engine) == 3
+    assert get_schema_version(engine) == 4
     assert "alarms" not in inspect(engine).get_table_names()
 
 

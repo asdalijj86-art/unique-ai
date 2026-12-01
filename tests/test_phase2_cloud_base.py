@@ -172,11 +172,12 @@ def test_describe_database_never_leaks_password():
 def test_migrations_idempotent_and_versioned(tmp_path):
     path = tmp_path / "mig.db"
     engine = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
-    assert apply_migrations(engine) == SCHEMA_VERSION == 3
-    assert apply_migrations(engine) == 3  # second run changes nothing
-    assert get_schema_version(engine) == 3
+    assert apply_migrations(engine) == SCHEMA_VERSION == 4
+    assert apply_migrations(engine) == 4  # second run changes nothing
+    assert get_schema_version(engine) == 4
     tables = inspect(engine).get_table_names()
-    for required in ("schema_migrations", "sync_changes", "sync_queue", "account_deletion_requests"):
+    for required in ("schema_migrations", "sync_changes", "sync_queue", "account_deletion_requests",
+                       "background_jobs", "background_job_events"):
         assert required in tables
     engine.dispose()
 
@@ -195,7 +196,7 @@ def test_migrations_upgrade_legacy_sessions_table(tmp_path):
                 "expires_at TIMESTAMP NOT NULL, created_at TIMESTAMP NOT NULL)"
             )
         )
-    assert apply_migrations(engine) == 3
+    assert apply_migrations(engine) == 4
     columns = {c["name"] for c in inspect(engine).get_columns("sessions")}
     assert {"device_id", "device_name", "last_seen_at"} <= columns
     engine.dispose()
@@ -210,7 +211,7 @@ def test_init_db_runs_migrations(tmp_path):
         init_db(settings)
         from database.session import get_engine
 
-        assert get_schema_version(get_engine(settings)) == 3
+        assert get_schema_version(get_engine(settings)) == 4
     finally:
         reset_engine()
 

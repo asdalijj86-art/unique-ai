@@ -1129,12 +1129,43 @@ def test_t29_tasks_created_executed_tracked(db_session):
 
 
 def test_t29_recurring_tasks_have_no_v3_home_recorded_gap():
-    from task_engine.engine import TaskEngine
+    # Phase 12: the gap is CLOSED — recurring tasks and the offline
+    # queue now have their v3 home in the persistent background-jobs
+    # queue (background_jobs.queue), not in TaskEngine itself.
+    # TaskEngine still has no schedule_recurring; the home is the
+    # queue: a recurring job reschedules on the same row, and an
+    # offline-created job waits for reconnect. The full behaviour is
+    # proven in tests/test_phase12_background_jobs.py; here we assert
+    # the home exists and a recurring job round-trips through it.
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
 
-    assert not hasattr(TaskEngine, "schedule_recurring"), (
-        "Recurring tasks are MISSING per traceability matrix P1-9b — "
-        "if this now exists, T-29 must be re-tested as a real feature."
-    )
+    from background_jobs.queue import enqueue_job, get_job, run_job
+    from database.models import Base, User
+    from performance.profiles import background_policy
+    from performance.throttle import BackgroundThrottle
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    db = sessionmaker(bind=engine)()
+    user = User(username="owner", password_hash="x", is_owner=True)
+    db.add(user)
+    db.commit()
+    job = enqueue_job(db, user.id, "t29-kind", {"echo": "tick"}, interval_seconds=3600)
+    assert job.interval_seconds == 3600 and job.next_run_at is not None
+    ran = []
+
+    def _handler(payload):
+        ran.append(payload)
+        return {"ok": True}
+
+    outcome = run_job(db, job, BackgroundThrottle(background_policy("standard")),
+                      {"t29-kind": _handler}, online=True)
+    assert outcome.decision == "ran"
+    fresh = get_job(db, job.id)
+    assert fresh.status == "queued"  # rescheduled, not deleted
+    assert fresh.runs_completed == 1
+    assert ran == [{"echo": "tick"}]
 
 
 # ----------------------------------------------------------------------
