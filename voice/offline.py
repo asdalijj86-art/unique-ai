@@ -51,9 +51,17 @@ def describe_offline(voice_service: VoiceService | None = None) -> dict:
     # available unless a load was attempted and failed. ``loaded`` is
     # True only once a transcription has actually loaded the model in
     # this process, so a fresh process reports "not loaded yet" in the
-    # note — the first transcription loads it (one-time ~145 MB
-    # download, needs the network once). A failed load is never
-    # reported as available: that was the old hardcoded True.
+    # note — the first transcription loads it (one-time download,
+    # needs the network once). A failed load is never reported as
+    # available: that was the old hardcoded True. The download size
+    # in the note is the shipped model's measured size (Phase 11:
+    # tiny 75 MB, base 142 MB, small 464 MB, medium 1.6 GB) — it was
+    # "~145 MB" when the default was base; the default is small
+    # since the 2026-11-30 voice decision, so the note follows the
+    # model instead of naming a stale size.
+    _WHISPER_MODEL_MB = {"tiny": 75, "base": 142, "small": 464, "medium": 1600}
+    _model_mb = _WHISPER_MODEL_MB.get(service.stt.model_name)
+    _size_note = (f"~{_model_mb} MB" if _model_mb else "a one-time download")
     stt_info = describe_stt(service.stt.model_name)
     whisper_error = stt_info.get("load_error")
     whisper_loaded = bool(stt_info.get("loaded"))
@@ -71,9 +79,9 @@ def describe_offline(voice_service: VoiceService | None = None) -> dict:
         )
     else:
         whisper_note = (
-            "Local faster-whisper model; not loaded yet in this "
+            f"Local faster-whisper model ({service.stt.model_name}); not loaded yet in this "
             "process — the first transcription loads it (downloads "
-            "~145 MB once, needs the network once)."
+            f"{_size_note} once, needs the network once)."
         )
     return {
         "offline_available": [

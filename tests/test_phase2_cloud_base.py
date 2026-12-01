@@ -132,7 +132,7 @@ def test_postgres_ddl_compiles_for_all_tables():
     — the Postgres schema check that is possible without a live
     server. A SQLite-only construct would fail or mistranslate here."""
     ddl = compile_postgres_ddl()
-    assert len(ddl) == 16
+    assert len(ddl) == 18
     for required in (
         "users",
         "sessions",
@@ -141,6 +141,8 @@ def test_postgres_ddl_compiles_for_all_tables():
         "sync_queue",
         "account_deletion_requests",
         "api_keys",
+        "background_jobs",
+        "background_job_events",
     ):
         assert required in ddl
     # Per-device columns made it into the Postgres DDL.
@@ -335,7 +337,7 @@ def test_api_v1_status(client):
     assert body["api_version"] == "1"
     assert body["app_version"] == "0.9.0"
     assert body["database"]["backend"] == "sqlite"
-    assert body["schema_version"] == 3
+    assert body["schema_version"] == 4
     assert body["cloud"]["true_24_7"] is False
     assert body["cloud"]["free_only"] is True
     assert body["locked"] is False
@@ -669,7 +671,7 @@ def test_backup_restore_roundtrip(client, db_session, tmp_path):
     backup_path = str(tmp_path / "backup.json")
     envelope = build_cloud_backup_file(db_session, settings, backup_path, owner.id)
     assert envelope["encrypted"] is True
-    assert envelope["source"]["schema_version"] == 3
+    assert envelope["source"]["schema_version"] == 4
     assert envelope["source"]["git_head"]  # provenance recorded
     assert os.path.exists(backup_path)
     verified = verify_cloud_backup_file(backup_path)

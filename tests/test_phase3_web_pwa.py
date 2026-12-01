@@ -185,7 +185,7 @@ def test_api_v1_status_shape_used_by_home_screen(client):
     assert data["api_version"] == "1"
     assert data["app_version"] == "0.9.0"
     assert data["database"]["backend"] == "sqlite"
-    assert data["schema_version"] == 3
+    assert data["schema_version"] == 4
     assert data["locked"] is False
     cloud = data["cloud"]
     # The cloud summary the home screen renders.

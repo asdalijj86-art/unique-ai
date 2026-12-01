@@ -46,7 +46,7 @@ from voice.commands import parse_voice_command
 from voice.errors import TTSError
 from voice.session import VoiceSession
 from voice.settings import load_voice_settings
-from voice.stt import Transcription, WhisperSTT
+from voice.stt import DEFAULT_MODEL, Transcription, WhisperSTT
 from voice.tts import TTSService
 from voice.vad import FRAME_BYTES
 from voice.wakeword import detect_wake_word, strip_wake_word
@@ -1298,7 +1298,7 @@ def test_fix_offline_whisper_healthy_leg_reports_available(monkeypatch):
     """(a) A healthy Whisper leg — model loaded in this process, no
     load error — reports available, and the note says it is loaded."""
     monkeypatch.setattr("voice.stt._MODEL", object())
-    monkeypatch.setattr("voice.stt._MODEL_NAME", "base")
+    monkeypatch.setattr("voice.stt._MODEL_NAME", DEFAULT_MODEL)
     monkeypatch.setattr("voice.stt._MODEL_ERROR", None)
     leg = _whisper_leg()
     assert leg["available"] is True
@@ -1309,7 +1309,7 @@ def test_fix_offline_whisper_load_error_reports_unavailable(monkeypatch):
     """(b) A broken/missing model — simulated via load_error — reports
     NOT available, and the note carries the error."""
     monkeypatch.setattr("voice.stt._MODEL", None)
-    monkeypatch.setattr("voice.stt._MODEL_NAME", "base")
+    monkeypatch.setattr("voice.stt._MODEL_NAME", DEFAULT_MODEL)
     monkeypatch.setattr("voice.stt._MODEL_ERROR", "simulated: model file missing")
     leg = _whisper_leg()
     assert leg["available"] is False
@@ -1337,7 +1337,7 @@ def test_fix_offline_endpoint_whisper_load_error_reports_unavailable(
     """The API surface reports the same: with a recorded Whisper load
     failure, GET /api/v1/voice/offline shows whisper-stt unavailable."""
     monkeypatch.setattr("voice.stt._MODEL", None)
-    monkeypatch.setattr("voice.stt._MODEL_NAME", "base")
+    monkeypatch.setattr("voice.stt._MODEL_NAME", DEFAULT_MODEL)
     monkeypatch.setattr("voice.stt._MODEL_ERROR", "simulated: model file missing")
     owner = _owner_headers(client)
     data = client.get("/api/v1/voice/offline", headers=owner).json()
