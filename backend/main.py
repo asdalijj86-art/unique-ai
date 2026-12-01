@@ -1709,9 +1709,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Phase 11 (plan §10): the voice service is stateless — settings
     # live in the preferences table and are read per request.
     # Phase 11 (plan §22, T-9): the STT model follows the live
-    # resource profile at startup — tiny on low, base on standard,
-    # small on high; UNIQUE_AI_WHISPER_MODEL always wins. On this VM
-    # the profile is standard, so the model stays "base".
+    # resource profile at startup — tiny on low, small on standard
+    # and high (Phase 12: "small" is the shipped default);
+    # UNIQUE_AI_WHISPER_MODEL always wins. On this VM
+    # the profile is standard, so the model is "small".
     _startup_profile = describe_profile()
     voice_service = VoiceService(
         stt=WhisperSTT(model_name=select_whisper_model(_startup_profile["profile"]))

@@ -44,8 +44,8 @@ def model_for_profile(profile: str) -> str:
 
     Delegates to :func:`performance.profiles.select_whisper_model`;
     an explicit ``UNIQUE_AI_WHISPER_MODEL`` env value always wins.
-    The standing default is unchanged: a ``"standard"`` profile
-    selects ``"base"``, exactly as before.
+    The standing default is "small" (Phase 12 voice decision):
+    a ``"standard"`` profile selects ``"small"``.
     """
     from performance.profiles import select_whisper_model
 

@@ -135,7 +135,9 @@ def test_t9_light_mode_off_on_healthy_standard():
 
 def test_t9_model_selection_by_profile_and_override():
     assert select_whisper_model("low") == "tiny"
-    assert select_whisper_model("standard") == "base"
+    # Phase 12: "small" is the shipped default on standard too (the
+    # voice-fix decision supersedes Phase 11's initial "base" value).
+    assert select_whisper_model("standard") == "small"
     assert select_whisper_model("high") == "small"
     # An explicit operator choice always wins over the profile.
     assert select_whisper_model("low", override="small") == "small"
@@ -145,7 +147,7 @@ def test_t9_model_selection_by_profile_and_override():
 def test_t9_model_for_profile_matches_default():
     from voice.stt import DEFAULT_MODEL, model_for_profile
 
-    assert model_for_profile("standard") == DEFAULT_MODEL == "base"
+    assert model_for_profile("standard") == DEFAULT_MODEL == "small"
 
 
 def test_t9_tts_stays_local_on_low_no_online_fallback():
@@ -820,7 +822,11 @@ def test_t17_game_studio_picks_mode_and_scaffolds():
 def test_t18_no_source_text_means_no_invented_answer():
     from studios.library import ask_from_sources
 
-    result = ask_from_sources("What is photosynthesis?")
+    # Phase 12: the store is seeded now (23 books), so the unscoped
+    # question is answered from a real seeded science page. The
+    # honest-refusal path is tested here against a real catalog book
+    # with no seeded text (pctb-9-chemistry is not in the store).
+    result = ask_from_sources("What is photosynthesis?", book_id="pctb-9-chemistry")
     assert result["answered"] is False
     assert result["reason"] == "no_source_text"
     assert "not" in result["message"].lower() or "No source" in result["message"]

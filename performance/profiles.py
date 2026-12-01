@@ -64,7 +64,10 @@ HIGH_CPU_COUNT = 8
 HIGH_DISK_FREE_GB = 20.0
 
 WHISPER_MODEL_LOW = "tiny"
-WHISPER_MODEL_STANDARD = "base"
+WHISPER_MODEL_STANDARD = "small"  # Phase 12: the shipped default is
+# "small" (voice-fix decision, measured 70-75% live routing vs 30% for
+# base); the profile path must agree with voice/stt.py DEFAULT_MODEL,
+# or the startup model would silently stay "base".
 WHISPER_MODEL_HIGH = "small"
 
 _NON_ESSENTIAL_LOW = ["background-ocr", "tile-prefetch", "provider-prefetch"]
