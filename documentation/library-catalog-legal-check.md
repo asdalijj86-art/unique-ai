@@ -269,3 +269,26 @@ of the mirror homepage.
   `~/workspace/.tmp-library-fix-verify/seeds-ocr/` (21 files; 12
   duplicates of seeded books, 9 unmerged, 1,420 pages).
 - No hosted PDFs: `find studios/ backend/ -name '*.pdf'` → none.
+
+## 6. Phase 13 addendum (2026-12-01, coordinator — after the check above)
+
+The 9 seeds in §2.5 were merged by the Phase 13 coordinator after
+this check was written, so §2.5's "unmerged" status is now
+superseded:
+
+- Merge: `scripts/seed_library_text.py --check` first (9 books
+  valid), then merged with provenance note "Phase 13: merge 9 OCR'd
+  books classes 6-8 (1,420 pages), validated per
+  seed-merge-report.md 2026-12-01". Commit `d81a2f0a` on
+  `master-plan-2-phase13`.
+- Store verified before/after: **23 books / 4,614 pages → 32 books /
+  6,034 pages**; all 9 new ids present; `pctb-9-بیالوجی` still NOT
+  seeded (held per library-fix report §7).
+- Validation: `tests/test_library_text_fill.py` — **6 passed, RC=0**
+  on the merged store (log `~/workspace/.tmp-p13-merge/` run).
+- The "23 seeded / 4,614 pages" counts in §2.3 and §5 above now read
+  **32 books / 6,034 pages**; the per-book analysis is unchanged.
+  The 12 duplicate seeds remain duplicates (upserts, not new books).
+- The stale provenance wording flagged in §4 ("No book is seeded
+  yet") is unchanged by the merge — still stale wording, data
+  unaffected.

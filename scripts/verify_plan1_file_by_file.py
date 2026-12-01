@@ -228,17 +228,33 @@ FEATURES: list[Feature] = [
                         r"/api/v1/account/delete/cancel"])],
             note="Built per ruling E.2 after the snapshot (was REMOVED by "
                  "design in Plan 1); T-23 PASS."),
-    Feature("P1-20", "File management", "PARTIAL", "PARTIAL", "partial",
+    Feature("P1-20", "File management", "PARTIAL", "EXISTS", "exists",
             [FileCheck("studios/documents.py",
-                       [r"def create_document", r"def render_pdf"]),
+                       [r"def create_document", r"def render_pdf",
+                        r"def supported_document_formats",
+                        r"def export_document_office",
+                        r"def list_documents", r"def delete_document"]),
              FileCheck("studios/media.py",
-                       [r"def probe_file", r"def store_upload"])],
-            [AbsenceCheck(["studios", "backend/main.py"],
-                          r"docx|python-docx|openpyxl|python-pptx",
-                          "no Word/Excel/PowerPoint handling in code")],
-            note="PARTIAL: basic file ops + Document/Media studios exist; "
-                 "Word/Excel/PowerPoint handling absent; render_pdf exists "
-                 "but was never exercised in any test (T-34)."),
+                       [r"def probe_file", r"def store_upload",
+                        r"def list_media", r"def delete_media"]),
+             FileCheck("studios/office.py",
+                       [r"def extract_docx", r"def extract_xlsx",
+                        r"def extract_pptx", r"def create_docx",
+                        r"def create_xlsx", r"def create_pptx"])],
+            note="RE-ADJUDICATED Phase 13 (2026-12-01): the re-audit's two "
+                 "named deficiencies are closed by the Phase 13 docs "
+                 "package — Word/Excel/PowerPoint handling now exists "
+                 "(studios/office.py + export registry in "
+                 "studios/documents.py) and render_pdf is exercised in "
+                 "tests/test_phase13_documents.py (T-34). The remaining "
+                 "phrase ('no Document-Studio-grade management') has no "
+                 "checkable remainder: create/edit/list/get/delete/export "
+                 "exist for documents and upload/list/metadata/delete/"
+                 "probe/store/edit exist for media; the studios spec "
+                 "check (item 27) found Document Studio verified 1:1 on "
+                 "constants with only the Word gap, now closed. Matrix "
+                 "status stays PARTIAL (the 2026-11-29 snapshot); current "
+                 "status is EXISTS."),
     Feature("P1-21", "Automation + scheduling (CHRONOS)", "PARTIAL", "PARTIAL",
             "partial",
             [FileCheck("voice/alarm.py", [r"class AlarmService"]),
@@ -449,6 +465,13 @@ def main() -> int:
         f"{k}={v}" for k, v in sorted(totals.items())))
     lines.append(f"- Agreement with the re-audit Appendix A 'Current' "
                  f"status: {agree}/{len(results)} rows")
+    readjudicated = [r["id"] for r in results
+                     if "RE-ADJUDICATED" in r["note"]]
+    if readjudicated:
+        lines.append(f"- Re-adjudicated vs Appendix A (Phase 13, see row "
+                     f"notes — the agreement count above includes these "
+                     f"rows under their new expected status): "
+                     f"{', '.join(readjudicated)}")
     lines.append("")
     lines.append("Verdict meanings: **PASS** — every required file + symbol "
                  "found. **PASS\\*** — PASS with a recorded caveat. **PARTIAL** "
