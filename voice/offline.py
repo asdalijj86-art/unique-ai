@@ -31,7 +31,16 @@ if TYPE_CHECKING:
 
 def describe_offline(voice_service: VoiceService | None = None) -> dict:
     """Offline vs online-only capabilities, from live provider state."""
-    service = voice_service or VoiceService()
+    # Phase 11 fix (defect found by T-27): VoiceService was only
+    # imported under TYPE_CHECKING, so calling describe_offline() with
+    # no service raised NameError. The import is local because
+    # voice/service.py imports this module at top level (a top-level
+    # import here would be circular).
+    if voice_service is None:
+        from voice.service import VoiceService as _VoiceService
+
+        voice_service = _VoiceService()
+    service = voice_service
     providers = {p["name"]: p for p in service.tts.describe_providers()}
     piper = providers.get("piper-tts", {})
     gemini = providers.get("gemini-tts", {})
