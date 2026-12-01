@@ -30,6 +30,7 @@
           "providers/**/*",
           "studios/**/*",
           "cloud/**/*",
+          "performance/**/*",
           "!**/__pycache__/**",
           "!**/*.pyc"
         ]
