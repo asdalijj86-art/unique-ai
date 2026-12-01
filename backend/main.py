@@ -199,6 +199,7 @@ built and launched; untested-on-device is labelled, never passed.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import shutil
@@ -509,11 +510,34 @@ class VoiceSynthesizeRequest(BaseModel):
     pitch: float | None = None
 
 
+class VoiceSynthesizeWithLipsyncRequest(BaseModel):
+    # Same 400-not-422 rule as VoiceSynthesizeRequest: text validated
+    # manually in the handler. Phase 13 (re-audit item 8).
+    text: str = Field(default="")
+    persona: str | None = Field(default=None, max_length=16)
+    emotion: str | None = Field(default=None, max_length=32)
+
+
+class VoiceSynthesizeWithLipsyncResponse(BaseModel):
+    provider: str | None
+    media_type: str | None
+    audio_base64: str
+    muted: bool
+    visemes: list[dict]
+    duration_s: float
+    emotion: str
+    expression: dict
+
+
 class VoiceSettingsRequest(BaseModel):
     persona: str = Field(default="", max_length=16)
     rate: float | None = None
     volume: float | None = None
     pitch: float | None = None
+    # Phase 13 (re-audit item 76): mute is validated manually (Any, not
+    # bool) so a string like "yes" is a 400, not a silent Pydantic
+    # coercion to True — same rule as WakeWordRequest below.
+    muted: Any = None
 
 
 class VoiceSettingsResponse(BaseModel):
@@ -526,6 +550,7 @@ class VoiceSettingsResponse(BaseModel):
     rate: float
     volume: float
     pitch: float
+    muted: bool
 
 
 # --- Master Plan 2 v3, Phase 7 (voice, wake word, alarm, offline) -----
@@ -5613,6 +5638,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             rate=current.rate,
             volume=current.volume,
             pitch=current.pitch,
+            muted=current.muted,
         )
 
     @app.get("/api/voice/status")
@@ -5629,7 +5655,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _apply_voice_settings(
         req: VoiceSettingsRequest, request: Request, user: User, db: SASession
     ) -> VoiceSettingsResponse:
-        """Validate + persist per-persona speed/volume/pitch."""
+        """Validate + persist per-persona speed/volume/pitch/mute."""
         # Voice settings are settings: owner-only, audited (Phase 13).
         _reject_agent_context(request, db, user, "change voice settings")
         persona = (req.persona or "").strip().lower()
@@ -5638,15 +5664,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="persona must be 'unique' or 'unica'.",
             )
-        if req.rate is None and req.volume is None and req.pitch is None:
+        if (
+            req.rate is None
+            and req.volume is None
+            and req.pitch is None
+            and req.muted is None
+        ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Provide at least one of 'rate', 'volume' or 'pitch'.",
+                detail="Provide at least one of 'rate', 'volume', 'pitch' or 'muted'.",
+            )
+        if req.muted is not None and not isinstance(req.muted, bool):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="'muted' must be true or false.",
             )
         prefs = _voice_prefs(db, user.id)
         try:
             updated = voice_service.update_settings(
-                persona, prefs, rate=req.rate, volume=req.volume, pitch=req.pitch
+                persona,
+                prefs,
+                rate=req.rate,
+                volume=req.volume,
+                pitch=req.pitch,
+                muted=req.muted,
             )
         except ValueError as exc:
             raise HTTPException(
@@ -5752,6 +5793,84 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db: SASession = Depends(get_db),
     ):
         return await _synthesize_response(req, request, user, db)
+
+    async def _synthesize_with_lipsync_response(
+        req: VoiceSynthesizeWithLipsyncRequest,
+        request: Request,
+        user: User,
+        db: SASession,
+    ) -> VoiceSynthesizeWithLipsyncResponse:
+        """Synthesise ``req.text`` and return audio + lip-sync metadata.
+
+        Phase 13 (re-audit item 8): same validation + honesty rules as
+        ``_synthesize_response`` — bad input is a 400; every provider
+        failing is a 502 naming the providers, never a 200 with empty
+        audio — except when muted, where empty audio is the honest
+        answer (the service calls no provider at all then).
+        """
+        # Speaking needs the "voice" permission for an agent context.
+        _agent_permission(request, db, user, "voice", "synthesize speech")
+        text = (req.text or "").strip()
+        if not text:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Text must not be empty.",
+            )
+        if len(text) > 5000:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Text must be at most 5000 characters.",
+            )
+        if req.persona is not None:
+            persona = req.persona.strip().lower()
+            if not is_valid_persona(persona):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="persona must be 'unique' or 'unica'.",
+                )
+        else:
+            persona = get_active_persona(db, user.id)
+        prefs = _voice_prefs(db, user.id)
+        settings = voice_service.get_settings(persona, prefs)
+        try:
+            result = await voice_service.synthesize_with_lipsync(
+                settings, text, req.emotion
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        except (TTSError, VoiceProviderUnavailable) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+        if not result["muted"] and not result["audio"]:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Synthesis returned no audio.",
+            )
+        return VoiceSynthesizeWithLipsyncResponse(
+            provider=result["provider"],
+            media_type=result["media_type"],
+            audio_base64=base64.b64encode(result["audio"]).decode("ascii"),
+            muted=result["muted"],
+            visemes=result["visemes"],
+            duration_s=result["duration_s"],
+            emotion=result["emotion"],
+            expression=result["expression"],
+        )
+
+    @app.post(
+        "/api/voice/synthesize-with-lipsync",
+        response_model=VoiceSynthesizeWithLipsyncResponse,
+    )
+    async def synthesize_with_lipsync_route(
+        req: VoiceSynthesizeWithLipsyncRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return await _synthesize_with_lipsync_response(req, request, user, db)
 
     @app.websocket("/ws/voice")
     async def voice_websocket(
@@ -6064,6 +6183,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db: SASession = Depends(get_db),
     ):
         return await _synthesize_response(req, request, user, db)
+
+    @app.post(
+        "/api/v1/voice/synthesize-with-lipsync",
+        response_model=VoiceSynthesizeWithLipsyncResponse,
+    )
+    async def synthesize_with_lipsync_v1_route(
+        req: VoiceSynthesizeWithLipsyncRequest,
+        request: Request,
+        user: User = Depends(_mutating_owner),
+        db: SASession = Depends(get_db),
+    ):
+        return await _synthesize_with_lipsync_response(req, request, user, db)
 
     @app.get("/api/v1/voice/offline")
     def voice_v1_offline_route(
