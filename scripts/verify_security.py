@@ -104,6 +104,14 @@ def main() -> int:
     from cryptography.fernet import Fernet
 
     env["UNIQUE_AI_SECRET_KEY"] = Fernet.generate_key().decode()
+    # Phase 11 fix: a throwaway AES-256 memory key too. Without it
+    # POST /api/memory fails closed with 503 ("UNIQUE_AI_MEMORY_KEY
+    # is not set") and the backup round-trip below could never run —
+    # the script reported 46/51 with the memory create/delete/restore
+    # checks failing on a missing key, not on a product defect.
+    from security.memory_encryption import generate_memory_key
+
+    env["UNIQUE_AI_MEMORY_KEY"] = generate_memory_key()
     env.pop("GEMINI_API_KEY", None)
     env["UNIQUE_AI_PROVIDER"] = "mock"
 
