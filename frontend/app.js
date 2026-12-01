@@ -220,8 +220,12 @@
   }
   function initMapNow() {
     try {
+      // NOTE (Phase 11 fix): `container` was a local of initMap() only —
+      // referencing it here threw ReferenceError and the map never
+      // started ("The map could not be started: container is not
+      // defined"). Resolve the element here.
       var map = new maplibregl.Map({
-        container: container,
+        container: $("map"),
         style: {
           version: 8,
           sources: {

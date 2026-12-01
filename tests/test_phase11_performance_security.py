@@ -861,6 +861,22 @@ def test_t19_maplibre_lazy_loads_and_error_path_is_honest():
     assert "renderCityMarkers" in app_js  # names are DOM labels (MAP RULE)
 
 
+def test_t19_map_init_references_a_real_container_element():
+    """Regression for a real defect the Phase 11 live-browser probe caught:
+    initMapNow() passed bare ``container`` to ``new maplibregl.Map`` —
+    but ``container`` was a local of initMap() only, so every login
+    showed "The map could not be started: container is not defined"
+    and the world map NEVER rendered (since Phase 10, commit c74c8f9f).
+    The map constructor must receive an element that exists in
+    index.html."""
+    app_js = open(os.path.join(REPO, "frontend", "app.js"), encoding="utf-8").read()
+    index_html = open(os.path.join(REPO, "frontend", "index.html"), encoding="utf-8").read()
+    assert 'id="map"' in index_html
+    body = app_js.split("function initMapNow()")[1].split("function searchCities")[0]
+    assert "container: container," not in body
+    assert 'container: $("map")' in body
+
+
 def test_t19_map_search_uses_nominatim_and_shows_only_returned_fields():
     app_js = open(os.path.join(REPO, "frontend", "app.js"), encoding="utf-8").read()
     assert "nominatim.openstreetmap.org/search" in app_js
