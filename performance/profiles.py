@@ -221,8 +221,9 @@ def background_policy(profile: str) -> dict:
             "max_concurrent_background_tasks": 1,
             "background_ocr": "deferred",
             "background_ocr_note": (
-                "Background OCR is deferred on low profiles — queued, not dropped; "
-                "it runs when resources recover."
+                "Background OCR is deferred on low profiles — the caller must queue it; "
+                "no production caller is wired yet, so deferral-to-completion is "
+                "unimplemented (Phase 12 item)."
             ),
             "sync_interval_seconds": 300,
             "non_essential_stopped": list(_NON_ESSENTIAL_LOW),

@@ -72,7 +72,7 @@ class BackgroundThrottle:
                 self._record(kind, "deferred", reason)
                 return False, reason
             if kind == "background-ocr" and self._policy.get("background_ocr") == "deferred":
-                reason = "background OCR deferred on low profile — queued until resources recover"
+                reason = "background OCR deferred on low profile — caller must queue it (no caller wired yet)"
                 self._record(kind, "deferred", reason)
                 return False, reason
             running = sum(self._running.values())

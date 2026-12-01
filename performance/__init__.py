@@ -18,6 +18,10 @@ Design notes (honest limits, stated here so no test can over-claim):
 - Detection reads the host with the standard library only (``/proc``,
   ``os.getloadavg``, ``shutil.disk_usage``) — the same sources as
   ``backend.main._system_resources``. No ``psutil`` dependency.
+- The throttle gate has no production caller yet: no background job
+  path consults it and no queue exists, so deferral-to-completion is
+  unimplemented — the gate records the decision and its contract
+  requires the caller to queue deferred work (Phase 12 item).
 - Network is NOT probed by default: ``network_rtt_ms=None`` means
   "unknown", never "slow". A caller that measured a round-trip time
   may pass it in; a down/slow network only counts when measured.
