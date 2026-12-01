@@ -132,7 +132,11 @@ def test_postgres_ddl_compiles_for_all_tables():
     — the Postgres schema check that is possible without a live
     server. A SQLite-only construct would fail or mistranslate here."""
     ddl = compile_postgres_ddl()
-    assert len(ddl) == 18
+    # Phase 13 (re-audit item 74 / P1-9d): the failed-task notifications
+    # table is the 19th — the pin moves 18 -> 19 deliberately, with
+    # the new table named in the required list below. If this count
+    # moves again, a schema change happened: check migrations.py.
+    assert len(ddl) == 19
     for required in (
         "users",
         "sessions",
@@ -143,6 +147,7 @@ def test_postgres_ddl_compiles_for_all_tables():
         "api_keys",
         "background_jobs",
         "background_job_events",
+        "task_notifications",
     ):
         assert required in ddl
     # Per-device columns made it into the Postgres DDL.

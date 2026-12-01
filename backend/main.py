@@ -1804,6 +1804,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _create_side_browser_files_router(get_db, _current_owner, _mutating_owner)
     )
 
+    # Phase 13 (re-audit List 2, item 74): mount the failed-task
+    # notifications router. Standalone router (no backend.main import
+    # inside it); auth mirrors _current_user, same get_db object.
+    from task_engine.notify_api import router as _task_notifications_router
+
+    app.include_router(_task_notifications_router)
+
     # Security audit fix (Defect 1): a missing/invalid memory key or a
     # tampered memory ciphertext fails loudly with 503 (safe message —
     # never memory content or key material), never as silent empty
