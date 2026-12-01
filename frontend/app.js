@@ -126,7 +126,22 @@
     $("loginView").hidden = true;
     $("appView").hidden = false;
     refreshAll();
+    loadPerformanceProfile();
     initMap();
+  }
+
+  /* ---------- adaptive performance (Phase 11, v3 §22, T-9) ---------- */
+  /* Fetches the live resource profile; on a low-resource profile the
+     server reports light_mode=true and the app sheds animation/blur
+     (see .light-mode in styles.css). The profile is display state —
+     the server enforces model selection + background policy. */
+  function loadPerformanceProfile() {
+    return api("/api/v1/performance/profile").then(function (p) {
+      if (!p) return;
+      state.performanceProfile = p.profile;
+      state.performanceLightMode = !!p.light_mode;
+      document.body.classList.toggle("light-mode", !!p.light_mode);
+    }).catch(function (err) { console.error(err); });
   }
 
   /* ---------- interactive world map (Phase 10, plan §7) ---------- */
@@ -171,16 +186,39 @@
       routeKm: state.mapRoute ? state.mapRoute.distance_km : null,
     };
   }
+  /* Phase 11 (v3 §21, lazy loading): MapLibre GL JS (939 KB vendored)
+     loads on demand the first time the map initialises — it is no
+     longer a render-blocking script in index.html. The service worker
+     still precaches it, so the PWA works offline. A failed load keeps
+     the honest "did not load" error instead of a silent empty map. */
+  state.mapLibPromise = null;
+  function ensureMapLib() {
+    if (typeof maplibregl !== "undefined") return Promise.resolve(true);
+    if (state.mapLibPromise) return state.mapLibPromise;
+    state.mapLibPromise = new Promise(function (resolve) {
+      var s = document.createElement("script");
+      s.src = "/vendor/maplibre-gl.js";
+      s.onload = function () { resolve(true); };
+      s.onerror = function () { state.mapLibPromise = null; resolve(false); };
+      document.head.appendChild(s);
+    });
+    return state.mapLibPromise;
+  }
   function initMap() {
     if (state.map) { state.map.resize(); return; }
     var container = $("map");
     if (!container) return;
-    if (typeof maplibregl === "undefined") {
-      var err = $("mapError");
-      err.textContent = "The map library (MapLibre GL JS) did not load — /vendor/maplibre-gl.js is missing or blocked. Tiles and search need it.";
-      err.hidden = false;
-      return;
-    }
+    ensureMapLib().then(function (ok) {
+      if (!ok || typeof maplibregl === "undefined") {
+        var err = $("mapError");
+        err.textContent = "The map library (MapLibre GL JS) did not load — /vendor/maplibre-gl.js is missing or blocked. Tiles and search need it.";
+        err.hidden = false;
+        return;
+      }
+      initMapNow();
+    });
+  }
+  function initMapNow() {
     try {
       var map = new maplibregl.Map({
         container: container,

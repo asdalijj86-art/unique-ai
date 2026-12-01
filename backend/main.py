@@ -412,6 +412,11 @@ from platforms import (
     measure_sizes,
     platform_order,
 )
+# Master Plan 2 v3, Phase 11 (performance, §21/§22, T-9): resource
+# profiles, light mode, model selection, background throttling.
+from performance.profiles import describe_profile, select_whisper_model
+from performance.throttle import BackgroundThrottle
+from voice.stt import WhisperSTT
 
 
 class RegisterRequest(BaseModel):
@@ -1703,7 +1708,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     workspace_manager = WorkspaceManager(base_dir=settings.workspace_dir)
     # Phase 11 (plan §10): the voice service is stateless — settings
     # live in the preferences table and are read per request.
-    voice_service = VoiceService()
+    # Phase 11 (plan §22, T-9): the STT model follows the live
+    # resource profile at startup — tiny on low, base on standard,
+    # small on high; UNIQUE_AI_WHISPER_MODEL always wins. On this VM
+    # the profile is standard, so the model stays "base".
+    _startup_profile = describe_profile()
+    voice_service = VoiceService(
+        stt=WhisperSTT(model_name=select_whisper_model(_startup_profile["profile"]))
+    )
+    # Phase 11 (plan §22, T-9): the in-process background-work gate,
+    # seeded from the same live profile (low → OCR deferred, cap 1).
+    background_throttle = BackgroundThrottle(_startup_profile["background"])
     # Phase 12 (plan §11): one integration service per app instance —
     # the registry, the last-test record per integration, and the
     # in-memory pending drafts for the two-step confirmation flow.
@@ -1904,6 +1919,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         result = measure_wake(url)
         result["sleep_behaviour"] = describe_sleep_behaviour()
         return result
+
+    @app.get("/api/v1/performance/profile")
+    def api_v1_performance_profile(user: User = Depends(_current_user)):
+        # T-9: live resource profile — light mode, model selection,
+        # background policy — from live host readings, never simulated
+        # or hard-coded. Re-read on every call so a machine under
+        # memory pressure is reported as it is now, not at startup.
+        profile = describe_profile()
+        profile["background_throttle"] = {
+            "running": background_throttle.running(),
+            "recent_decisions": background_throttle.decisions(limit=10),
+        }
+        return profile
 
     # --- Sync (T-24/T-27) -------------------------------------------
     # Agent contexts are refused: sync is account-level state, and a

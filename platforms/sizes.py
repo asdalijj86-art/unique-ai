@@ -18,7 +18,8 @@ Each number carries a ``status``:
 The <1 GB base-install target (§21) is a TARGET, not a guarantee
 (amendments §C V3-4, still awaiting the user's confirmation as a
 hard gate). No feature is cut to hit it. The measured Linux
-installed base (276.7 MB) is under 1 GB; the FULL install
+installed base (278.0 MB, re-measured Phase 11, 2026-12-01; 276.7 MB
+at Phase 10) is under 1 GB; the FULL install
 (repo + venv + Chromium + models + Electron app, ~2.3 GB per
 deployment/README.md) is not the base app and is reported
 separately so the two are never confused.
@@ -61,27 +62,40 @@ def _na(note: str) -> dict:
 
 
 def _voice_models() -> dict:
-    """Voice-model sizes: nothing is downloaded in this VM.
+    """Voice-model sizes, measured Phase 11 (2026-12-01) from the
+    on-disk caches in this VM (``~/.cache/huggingface/hub`` with
+    ``du -L``, ``~/.cache/unique-ai/piper-voices``):
 
-    Whisper ``base`` is ~145 MB per voice/stt.py (documented, not
-    measured here); Piper voice models are optional downloads
-    (voice/piper_tts.py) and none exist on disk here. The full
-    offline set is therefore untested, honestly.
+    - Whisper ``base`` 142 MB (documented ~145 MB in voice/stt.py —
+      confirmed by measurement), ``tiny`` 75 MB, ``small`` 464 MB,
+      ``medium`` 1.6 GB.
+    - Piper Urdu voices on disk: ur_PK-aegis_female-medium 63.5 MB +
+      ur_PK-fasih-medium 64.8 MB = ~123 MB for the two voices
+      (~65 MB each, as voice/piper_tts.py states).
+
+    The caches live outside the repo, so these are host-cache
+    measurements, not repo bytes. There is no single defined "full
+    offline pack" to total — the parts above are the measurement;
+    ``full_offline_models`` stays untested for that reason.
     """
     return {
         "optional_voice_models": {
-            "mb": 145.0,
-            "status": "documented",
+            "mb": 142.0,
+            "status": "measured",
             "note": (
-                "Whisper 'base' ~145 MB download on first use "
-                "(voice/stt.py) — documented, NOT downloaded or "
-                "measured here. Piper voices are optional downloads; "
-                "none exist on disk in this VM."
+                "Whisper 'base' 142 MB measured on disk "
+                "(~/.cache/huggingface/hub, du -L, Phase 11 2026-12-01; "
+                "documented ~145 MB in voice/stt.py). Also measured: "
+                "tiny 75 MB, small 464 MB, medium 1.6 GB. Piper Urdu "
+                "voices on disk: 123 MB for two voices "
+                "(aegis 63.5 MB + fasih 64.8 MB)."
             ),
         },
         "full_offline_models": _untested(
-            "No voice-model packs are downloaded in this VM, so the "
-            "full offline-models total cannot be measured here."
+            "No single 'full offline pack' is defined in the plan, so "
+            "no one total is claimed; the parts are measured (see "
+            "optional_voice_models: Whisper base 142 / small 464 / "
+            "tiny 75 MB, Piper Urdu 123 MB for two voices)."
         ),
         "post_update_storage": _untested(
             "No update cycle has been run on any platform build here, "

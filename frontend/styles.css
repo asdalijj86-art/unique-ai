@@ -342,3 +342,11 @@ input { font: inherit; }
 .size-table { border-collapse: collapse; width: 100%; margin: 8px 0; font-size: 13px; }
 .size-table th, .size-table td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top; }
 .size-table th { font-weight: 700; }
+
+/* ---------- Phase 11 (adaptive performance, v3 §22, T-9): light mode ---------- */
+/* Engaged by app.js (loadPerformanceProfile) when the live resource
+   profile is "low" (or available RAM < 1 GB): the app sheds
+   animation and blur so a low-resource device stays responsive.
+   Content and features are unchanged — nothing is cut. */
+body.light-mode * { animation: none !important; transition: none !important; }
+body.light-mode .avatar-svg { filter: none; }

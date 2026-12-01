@@ -35,6 +35,19 @@ from voice.errors import STTUnavailable
 DEFAULT_MODEL = os.environ.get("UNIQUE_AI_WHISPER_MODEL", "base")
 SAMPLE_RATE = 16000
 
+
+def model_for_profile(profile: str) -> str:
+    """Whisper model for a resource ``profile`` (Phase 11, v3 §22).
+
+    Delegates to :func:`performance.profiles.select_whisper_model`;
+    an explicit ``UNIQUE_AI_WHISPER_MODEL`` env value always wins.
+    The standing default is unchanged: a ``"standard"`` profile
+    selects ``"base"``, exactly as before.
+    """
+    from performance.profiles import select_whisper_model
+
+    return select_whisper_model(profile, os.environ.get("UNIQUE_AI_WHISPER_MODEL") or None)
+
 # One model per process — loading is expensive (seconds + RAM), so the
 # instance is shared and guarded by a lock. Transcription itself is
 # also serialised: faster-whisper on CPU is not meaningfully parallel

@@ -197,7 +197,11 @@
   <div id="drawerBody" class="drawer-body"></div>
 </aside>
 
-<script src="/vendor/maplibre-gl.js"></script>
+<!-- Phase 11 (v3 §21, lazy loading): MapLibre GL JS is NOT loaded here
+     any more — app.js loads /vendor/maplibre-gl.js on demand the first
+     time the map initialises (ensureMapLib), so the 939 KB library is
+     no longer render-blocking on login. The service worker still
+     precaches it for offline use. -->
 <script src="/app.js"></script>
 </body>
 </html>
