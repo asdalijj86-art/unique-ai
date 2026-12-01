@@ -1754,6 +1754,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # providers routes), never by rebuilding the registry.
     app.state.provider_registry = ProviderRegistry(settings=settings)
 
+    # Phase 13 (re-audit List 2, items 32/35): mount the camera
+    # permission gate and the Side Browser file routers. Both are
+    # deny-by-default and owner-only; mutations are Master
+    # Lock-gated through _mutating_owner like every other mutation.
+    # (The factories never import backend.main, so there is no
+    # circular import.)
+    from backend.side_browser_files import (
+        create_side_browser_files_router as _create_side_browser_files_router,
+    )
+    from security.camera_gate import CameraPermissionStore as _CameraPermissionStore
+    from security.camera_gate import (
+        create_camera_gate_router as _create_camera_gate_router,
+    )
+
+    app.include_router(
+        _create_camera_gate_router(
+            _CameraPermissionStore(settings.workspace_dir),
+            _current_owner,
+            _mutating_owner,
+        )
+    )
+    app.include_router(
+        _create_side_browser_files_router(get_db, _current_owner, _mutating_owner)
+    )
+
     # Security audit fix (Defect 1): a missing/invalid memory key or a
     # tampered memory ciphertext fails loudly with 503 (safe message —
     # never memory content or key material), never as silent empty
